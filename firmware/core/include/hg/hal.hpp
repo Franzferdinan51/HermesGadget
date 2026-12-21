@@ -64,6 +64,9 @@ class Display {
   // (a transfer was lost and this display cannot hold the rows to resend them).
   // The UI answers it by redrawing the whole screen.
   virtual bool take_redraw_request() { return false; }
+  // CPU-frequency hint around a frame (a banded display uses it to render at full speed).
+  virtual void begin_draw() {}
+  virtual void end_draw() {}
 };
 
 // Microphone: after start() succeeds, the port delivers mono PCM16 samples at
@@ -193,6 +196,10 @@ class Power {
   virtual ~Power() = default;
   // A failed read must return nullopt, never the previous reading.
   virtual std::optional<PowerStatus> read() = 0;
+  // The app sets this before read() while a voice turn is streaming audio, so a
+  // voltage-only estimate can skip a sample sagged by the call's load. Boards
+  // with a real fuel gauge or no voltage estimate can ignore it.
+  virtual void set_load_hint(bool high_load) { (void)high_load; }
   // Override when this controls a peripheral rail rather than device shutdown.
   virtual bool can_power_off() const { return true; }
   virtual bool power_off() = 0;

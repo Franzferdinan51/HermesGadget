@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "sdkconfig.h"
+
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
@@ -173,15 +175,29 @@ void AmoledDisplay::command(uint8_t cmd, const uint8_t* data, size_t len) {
 
 bool AmoledDisplay::begin(const AmoledConfig& cfg) {
   cfg_ = cfg;
-  const size_t px = static_cast<size_t>(cfg.width) * cfg.height;
-  fb_ = static_cast<uint16_t*>(heap_caps_malloc(px * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  bounce_ = static_cast<uint16_t*>(heap_caps_malloc(static_cast<size_t>(cfg.width) * kBounceRows * 2, MALLOC_CAP_DMA));
-  if (!fb_ || !bounce_) {
+  frame_rows_ = cfg.height;
+  if (cfg.frame_rows) frame_rows_ = std::min<int>(cfg.height, cfg.frame_rows);
+  const size_t px = static_cast<size_t>(cfg.width) * frame_rows_;
+  if (frame_rows_ < cfg.height) {
+    // A banded framebuffer lives in internal DMA RAM: the UI renders window by window
+    // directly from it, so text-heavy scrolls never write to PSRAM and flush copies nothing.
+    fb_ = static_cast<uint16_t*>(heap_caps_malloc(px * 2, MALLOC_CAP_DMA));
+    bounce_ = nullptr;
+  } else {
+    fb_ = static_cast<uint16_t*>(heap_caps_malloc(px * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    bounce_ = static_cast<uint16_t*>(heap_caps_malloc(static_cast<size_t>(cfg.width) * kBounceRows * 2, MALLOC_CAP_DMA));
+  }
+  if (!fb_ || (frame_rows_ == cfg.height && !bounce_)) {
     ESP_LOGE(TAG, "not enough memory for a %ux%u framebuffer (is PSRAM enabled?)", cfg.width, cfg.height);
     return false;
   }
   std::memset(fb_, 0, px * 2);
   done_ = xSemaphoreCreateBinary();
+#if CONFIG_PM_ENABLE
+  // Rendering runs on the CPU: take the max-frequency lock only while a frame is drawn,
+  // so an idle watch can still sit at 80 MHz (the battery-budget default).
+  if (frame_rows_ < cfg.height) esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "hg-draw", &draw_lock_);
+#endif
 
   spi_bus_config_t bus = {};
   bus.sclk_io_num = cfg.sclk;
@@ -193,7 +209,7 @@ bool AmoledDisplay::begin(const AmoledConfig& cfg) {
   bus.data5_io_num = -1;
   bus.data6_io_num = -1;
   bus.data7_io_num = -1;
-  bus.max_transfer_sz = cfg.width * kBounceRows * 2 + 16;
+  bus.max_transfer_sz = cfg.width * std::max<int>(kBounceRows, frame_rows_) * 2 + 16;
   bus.flags = SPICOMMON_BUSFLAG_QUAD;
   if (!esp_ok(spi_bus_initialize(kHost, &bus, SPI_DMA_CH_AUTO), TAG, "spi_bus_initialize")) return false;
 
@@ -250,24 +266,27 @@ bool AmoledDisplay::begin(const AmoledConfig& cfg) {
   // A timed-out margin transfer may still own bounce_. Leave it untouched and
   // keep this display out of the HAL instead of starting normal drawing.
   if (!blank_margins()) return false;
-  // Each band's DMA transfer must finish before the bounce buffer is refilled.
-  bands_.emplace(
-      cfg.height, kBounceRows, 100,
-      [this](int y, int rows) {
-        const int w = cfg_.width;
-        std::memcpy(bounce_, fb_ + static_cast<size_t>(y) * w, static_cast<size_t>(rows) * w * 2);
-        const int x0 = cfg_.gap_x, x1 = cfg_.gap_x + w - 1;
-        const int ya = y + cfg_.gap_y, yb = y + rows - 1 + cfg_.gap_y;
-        const uint8_t cols[4] = {static_cast<uint8_t>(x0 >> 8), static_cast<uint8_t>(x0), static_cast<uint8_t>(x1 >> 8),
-                                 static_cast<uint8_t>(x1)};
-        const uint8_t lines[4] = {static_cast<uint8_t>(ya >> 8), static_cast<uint8_t>(ya), static_cast<uint8_t>(yb >> 8),
-                                  static_cast<uint8_t>(yb)};
-        command(0x2A, cols, 4);
-        command(0x2B, lines, 4);
-        return esp_lcd_panel_io_tx_color(io_, static_cast<int>(kRamWrite), bounce_, static_cast<size_t>(rows) * w * 2) ==
-               ESP_OK;
-      },
-      [this](uint32_t ms) { return xSemaphoreTake(done_, pdMS_TO_TICKS(ms)) == pdTRUE; });
+  // Each band's DMA transfer must finish before the bounce buffer is refilled. A banded
+  // framebuffer is flushed directly from internal RAM, without a staging copy.
+  if (frame_rows_ == cfg.height) {
+    bands_.emplace(
+        cfg.height, kBounceRows, 100,
+        [this](int y, int rows) {
+          const int w = cfg_.width;
+          std::memcpy(bounce_, fb_ + static_cast<size_t>(y) * w, static_cast<size_t>(rows) * w * 2);
+          const int x0 = cfg_.gap_x, x1 = cfg_.gap_x + w - 1;
+          const int ya = y + cfg_.gap_y, yb = y + rows - 1 + cfg_.gap_y;
+          const uint8_t cols[4] = {static_cast<uint8_t>(x0 >> 8), static_cast<uint8_t>(x0), static_cast<uint8_t>(x1 >> 8),
+                                   static_cast<uint8_t>(x1)};
+          const uint8_t lines[4] = {static_cast<uint8_t>(ya >> 8), static_cast<uint8_t>(ya), static_cast<uint8_t>(yb >> 8),
+                                    static_cast<uint8_t>(yb)};
+          command(0x2A, cols, 4);
+          command(0x2B, lines, 4);
+          return esp_lcd_panel_io_tx_color(io_, static_cast<int>(kRamWrite), bounce_, static_cast<size_t>(rows) * w * 2) ==
+                 ESP_OK;
+        },
+        [this](uint32_t ms) { return xSemaphoreTake(done_, pdMS_TO_TICKS(ms)) == pdTRUE; });
+  }
   ESP_LOGI(TAG, "CO5300 %ux%u ready", cfg.width, cfg.height);
   return true;
 }
@@ -278,8 +297,11 @@ bool AmoledDisplay::begin(const AmoledConfig& cfg) {
 // so they are blanked once here.
 bool AmoledDisplay::blank_margins() {
   if (cfg_.gap_y <= 0) return true;
-  const int w = cfg_.width, rows = std::min<int>(cfg_.gap_y, kBounceRows);
-  std::memset(bounce_, 0, static_cast<size_t>(w) * rows * 2);
+  const int w = cfg_.width;
+  const int banded = frame_rows_ < cfg_.height;
+  const int rows = std::min<int>(cfg_.gap_y, banded ? frame_rows_ : kBounceRows);
+  uint16_t* src = banded ? fb_ : bounce_;
+  if (!banded) std::memset(bounce_, 0, static_cast<size_t>(w) * rows * 2);
   const int x0 = cfg_.gap_x, x1 = cfg_.gap_x + w - 1;
   const uint8_t cols[4] = {static_cast<uint8_t>(x0 >> 8), static_cast<uint8_t>(x0), static_cast<uint8_t>(x1 >> 8),
                            static_cast<uint8_t>(x1)};
@@ -290,7 +312,7 @@ bool AmoledDisplay::blank_margins() {
                                 static_cast<uint8_t>(yb)};
       command(0x2A, cols, 4);
       command(0x2B, lines, 4);
-      if (esp_lcd_panel_io_tx_color(io_, static_cast<int>(kRamWrite), bounce_, static_cast<size_t>(n) * w * 2) != ESP_OK ||
+      if (esp_lcd_panel_io_tx_color(io_, static_cast<int>(kRamWrite), src, static_cast<size_t>(n) * w * 2) != ESP_OK ||
           xSemaphoreTake(done_, pdMS_TO_TICKS(100)) != pdTRUE) {
         ESP_LOGW(TAG, "couldn't blank rows %d-%d outside the window", y, yb);
         return false;
@@ -312,21 +334,67 @@ hg::DisplayInfo AmoledDisplay::info() const {
   return di;
 }
 
+void AmoledDisplay::begin_draw() {
+  if (draw_lock_) esp_pm_lock_acquire(draw_lock_);
+}
+
+void AmoledDisplay::end_draw() {
+  if (draw_lock_) esp_pm_lock_release(draw_lock_);
+}
+
 void AmoledDisplay::flush(uint16_t y0, uint16_t y1) {
   // Even start and even span: widen the dirty rows by at most one on each side.
   const int top = y0 & ~1;
   const int bottom = std::min<int>(cfg_.height, (y1 + 1) & ~1);
+  if (frame_rows_ < cfg_.height) {
+    const int row0 = top - frame_origin_;
+    if (row0 < 0 || row0 >= frame_rows_) {
+      repaint_.store(true, std::memory_order_relaxed);
+      return;
+    }
+    const int rows = std::min(bottom - top, frame_rows_ - row0);
+    if (rows <= 0) return;
+    const int w = cfg_.width, x0 = cfg_.gap_x, x1 = x0 + w - 1;
+    const int ya = top + cfg_.gap_y, yb = ya + rows - 1;
+    const uint8_t cols[4] = {static_cast<uint8_t>(x0 >> 8), static_cast<uint8_t>(x0), static_cast<uint8_t>(x1 >> 8),
+                             static_cast<uint8_t>(x1)};
+    const uint8_t lines[4] = {static_cast<uint8_t>(ya >> 8), static_cast<uint8_t>(ya), static_cast<uint8_t>(yb >> 8),
+                              static_cast<uint8_t>(yb)};
+    command(0x2A, cols, 4);
+    command(0x2B, lines, 4);
+    // The band buffer is already in DMA-capable internal RAM, so send it directly.
+    if (esp_lcd_panel_io_tx_color(io_, static_cast<int>(kRamWrite), fb_ + static_cast<size_t>(row0) * w,
+                                  static_cast<size_t>(rows) * w * 2) != ESP_OK ||
+        xSemaphoreTake(done_, pdMS_TO_TICKS(100)) != pdTRUE) {
+      repaint_.store(true, std::memory_order_relaxed);
+    }
+    return;
+  }
   report_band_event(TAG, bands_->flush(top, bottom));
 }
 
 void AmoledDisplay::set_backlight(uint8_t percent) {
   const uint8_t level = static_cast<uint8_t>(255u * std::min<uint8_t>(percent, 100) / 100u);
-  // Zero is screen sleep: turn the panel's output off too (display off keeps
-  // its memory, so drawing continues and waking needs no redraw delay).
-  if (level && !panel_on_) command(0x29, nullptr, 0);  // display on
+  // Zero is screen sleep: display off, then panel sleep in (DISPOFF -> 20 ms ->
+  // SLPIN). The CO5300 sleeps its controller and charge pump; wake exits sleep
+  // and turns the display back on before restoring brightness.
+  if (!level) {
+    if (panel_on_) {
+      command(0x28, nullptr, 0);  // display off
+      vTaskDelay(pdMS_TO_TICKS(20));
+      command(0x10, nullptr, 0);  // sleep in
+      vTaskDelay(pdMS_TO_TICKS(120));
+      panel_on_ = false;
+    }
+    return;
+  }
+  if (!panel_on_) {
+    command(0x11, nullptr, 0);  // sleep out
+    vTaskDelay(pdMS_TO_TICKS(120));
+    command(0x29, nullptr, 0);  // display on
+    panel_on_ = true;
+  }
   command(0x51, &level, 1);
-  if (!level && panel_on_) command(0x28, nullptr, 0);  // display off
-  panel_on_ = level != 0;
 }
 
 }  // namespace hgp

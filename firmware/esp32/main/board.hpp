@@ -169,6 +169,10 @@ struct AmoledConfig {
   int qspi_mhz = 40;
   bool round = false;
   uint8_t corner_inset = 0;  // extra top-bar padding for rounded corners (hg::DisplayInfo)
+  // Rows kept in a DMA-capable internal framebuffer instead of a whole-panel PSRAM one.
+  // The UI draws and flushes in windows of this height, which makes text-heavy screens
+  // (settings scrolling) render from internal RAM and removes the PSRAM->bounce copy.
+  uint16_t frame_rows = 0;
   AmoledPanel panel = AmoledPanel::Co5300_466;
   // Replaces the table's MADCTL (0x36) value when 0-255: the same glass mounted another
   // way round on another board. -1 keeps the table's value.

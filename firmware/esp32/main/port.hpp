@@ -17,6 +17,7 @@
 #include <sys/time.h>
 
 #include "freertos/FreeRTOS.h"  // must precede every other FreeRTOS header
+#include "esp_pm.h"
 
 #include "board.hpp"
 #include "axp2101.hpp"
@@ -419,6 +420,11 @@ class AmoledDisplay final : public hg::Display {
   uint16_t* framebuffer() override { return fb_; }
   void flush(uint16_t y0, uint16_t y1) override;
   void set_backlight(uint8_t percent) override;
+  int framebuffer_rows() const override { return frame_rows_ < cfg_.height ? frame_rows_ : 0; }
+  void set_frame_origin(int y) override { frame_origin_ = y; }
+  bool take_redraw_request() override { return repaint_.exchange(false, std::memory_order_relaxed); }
+  void begin_draw() override;
+  void end_draw() override;
 
  private:
   bool blank_margins();
@@ -431,6 +437,10 @@ class AmoledDisplay final : public hg::Display {
   SemaphoreHandle_t done_ = nullptr;
   std::optional<hg::BandFlush> bands_;
   bool panel_on_ = true;
+  int frame_rows_ = 0;      // panel rows fb_ holds (the whole panel unless banded)
+  int frame_origin_ = 0;    // panel row the first framebuffer row maps to
+  std::atomic<bool> repaint_{false};  // a banded transfer was lost: redraw whole screen
+  esp_pm_lock_handle_t draw_lock_ = nullptr;  // CPU at full speed while a frame is drawn
 };
 
 // The GPIO interrupt service, installed once for every driver that adds a pin handler: a second
@@ -750,7 +760,11 @@ class AxpPower final : public hg::Power {
  public:
   bool begin(i2c_master_bus_handle_t bus);
   bool enable_audio_supply() { return chip_ && chip_->enable_aldo1_3v3(); }
+  bool configure_small_cell_charge() { return chip_ && chip_->configure_small_cell_charge(); }
   std::optional<hg::PowerStatus> read() override { return chip_->read(); }
+  void set_load_hint(bool high_load) override {
+    if (chip_) chip_->set_load_hint(high_load);
+  }
   bool power_off() override { return chip_->power_off(); }
   // For boards whose PWR key reaches only the AXP2101 (BoardConfig::axp_power_key).
   void use_power_key();

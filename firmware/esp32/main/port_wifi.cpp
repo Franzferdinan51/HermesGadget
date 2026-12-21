@@ -331,10 +331,11 @@ void Wifi::scan_done() {
 }
 
 void Wifi::apply_power_save(uint32_t now, const hg::App& app) {
-  // Modem sleep only on battery and outside a turn, deeper while dozing quietly
-  // (wifi_power.hpp) unless `wifi_deep_sleep` is off; a board without a battery
-  // reading counts as plugged in.
-  const auto want = power_save_.change(now, [this] { return on_battery && on_battery(); }, app.in_turn(),
+  // Modem sleep on battery: off only while audio is streaming or the reply is
+  // being received, then deeper while dozing quietly (wifi_power.hpp) unless
+  // `wifi_deep_sleep` is off; a board without a battery reading counts as plugged in.
+  const auto want = power_save_.change(now, [this] { return on_battery && on_battery(); },
+                                       app.wifi_turn_active(),
                                        app.dozing() && app.wifi_deep_sleep(), app.traffic_at());
   if (!want) return;
   static constexpr wifi_ps_type_t kMode[] = {WIFI_PS_NONE, WIFI_PS_MIN_MODEM, WIFI_PS_MAX_MODEM};

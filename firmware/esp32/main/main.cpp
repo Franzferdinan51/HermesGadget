@@ -567,6 +567,8 @@ extern "C" void app_main(void) {
     hal.power = &g_power;
     if (board.axp_power_key) g_power.use_power_key();
     g_power.use_curves(board.battery_curve, board.battery_charge_curve);
+    if (board.name && std::strcmp(board.name, "esp32s3-touch-amoled-2.06") == 0 && !g_power.configure_small_cell_charge())
+      ESP_LOGW(TAG, "could not set the 2.06 small-cell charge profile");
     // Wi-Fi retries back off only on battery; unknown counts as plugged in.
     g_wifi.on_battery = [] { return g_power.external_power() == std::optional<bool>(false); };
   }

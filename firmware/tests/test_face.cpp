@@ -546,6 +546,91 @@ TEST("face: a blink under an expression still repaints the eyes") {
   }
 }
 
+TEST("companion face: Pip draws on the talk screens and repaints only its blob band") {
+  const uint16_t kBlue = hg::rgb565(90, 169, 242);
+  const uint16_t kBlueDim = hg::rgb565(52, 96, 140);
+  auto blue = [&](const std::vector<uint16_t>& fb) {
+    size_t n = 0;
+    for (uint16_t px : fb) {
+      const int r = (px >> 11) & 31, g = (px >> 5) & 63, b = px & 31;
+      n += (b >= 20 && g >= 30 && b > r * 2 && g > r);  // the lit cyan rim and eyes
+    }
+    return n;
+  };
+  hg::UiModel m = hero(Screen::Ready, Expression::Neutral, 10);
+  const std::vector<uint16_t> mascot = fresh(m);
+  m.companion_face = true;
+  const std::vector<uint16_t> pip = fresh(m);
+  CHECK(pip != mascot);
+  CHECK(blue(pip) > 150);   // eyes plus mouth plus the dim rim
+  CHECK(blue(mascot) < 20); // the default mascot has no cyan eyes
+
+  // The main (Ready) face has a visible quiet mouth below the eyes: look for a short cyan run
+  // near the centre of the face in the lower-middle band of the orb (away from the rim).
+  auto is_cyan = [](uint16_t px) {
+    const int r = (px >> 11) & 31, g = (px >> 5) & 63, b = px & 31;
+    return b >= 15 && g >= 24 && b > r * 2 && g > r;
+  };
+  int min_y = Panel::kH, max_y = 0;
+  for (int y = 0; y < Panel::kH; ++y)
+    for (int x = 0; x < Panel::kW; ++x)
+      if (is_cyan(pip[static_cast<size_t>(y) * Panel::kW + x])) {
+        min_y = std::min(min_y, y);
+        max_y = std::max(max_y, y);
+      }
+  size_t mouth_px = 0;
+  const int band0 = min_y + (max_y - min_y) * 58 / 100;
+  const int band1 = min_y + (max_y - min_y) * 82 / 100;
+  for (int y = band0; y <= band1; ++y)
+    for (int x = Panel::kW / 2 - 14; x <= Panel::kW / 2 + 14; ++x)
+      mouth_px += is_cyan(pip[static_cast<size_t>(y) * Panel::kW + x]);
+  CHECK(mouth_px > 4);
+
+  for (Screen s : {Screen::Ready, Screen::Listening, Screen::Thinking, Screen::Responding}) {
+    m = hero(s, Expression::Neutral, 10);
+    m.companion_face = true;
+    m.speaking = s == Screen::Responding;
+    CHECK(blue(fresh(m)) > 150);
+  }
+
+  // The companion setting is the explicit switch: it overrides a profile face/avatar too.
+  hg::mascot::Face face;
+  face.hash = "custom";
+  face.rgb565 = nullptr;
+  m = hero(Screen::Ready, Expression::Neutral, 10);
+  m.companion_face = true;
+  m.face = &face;
+  CHECK(blue(fresh(m)) > 150);
+  m.companion_face = false;
+  CHECK(blue(fresh(m)) < 20);
+
+  // Idle animation: a blink and a mouth move redraw the blob's own rows, never the whole panel,
+  // and incremental repaints match a fresh frame.
+  Panel p;
+  hg::Ui ui(p);
+  m = hero(Screen::Ready, Expression::Neutral, 10);
+  m.companion_face = true;
+  ui.render(m);
+  for (uint32_t f : {36u, 37u, 38u, 40u, 44u}) {  // blink, then a gaze/breath step
+    m.frame = f;
+    p.reset();
+    ui.render(m);
+    if (p.flushes) {
+      CHECK(p.rows < Panel::kH * 3 / 4);
+      CHECK(p.fb == fresh(m));
+    }
+  }
+  // With animation off the face stands still.
+  m.animate = false;
+  ui.render(m);
+  p.reset();
+  for (uint32_t f = 45; f < 60; ++f) {
+    m.frame = f;
+    ui.render(m);
+  }
+  CHECK_EQ(p.flushes, 0);
+}
+
 TEST("face: the mark stays whole on small, narrow and round panels, wherever the face puts its anchor") {
   // A still colour face whose thinking-dots anchor is in a corner: the mark must come back onto
   // the panel and under the top bar, with every pixel a mark in the middle of the face has.

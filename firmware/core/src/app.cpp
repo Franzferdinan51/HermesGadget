@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "hg/crypto.hpp"
@@ -73,6 +74,7 @@ constexpr int kDashboardVersion = 2;    // the newest dashboard message this fir
 constexpr size_t kDashMaxEach = 12;     // sessions, and tiles, kept from one dashboard message
 constexpr size_t kWidgetMax = 8;        // widgets kept from one dashboard message
 constexpr size_t kWidgetItems = 4;      // lines of a list widget
+constexpr size_t kWidgetBars = 24;      // bars of a chart widget
 constexpr size_t kWidgetText = 64;      // characters kept of each widget text: more than any screen's line
 // Microphone audio goes in 40 ms frames whatever the port delivers (the codec boards hand
 // over 13 ms at a time): each frame is a WebSocket message, a TLS record and a queue slot, so
@@ -85,7 +87,7 @@ constexpr uint32_t kBackoffMs[] = {1000, 2000, 4000, 8000, 15000, 30000};
 constexpr size_t kBackoffSteps = sizeof(kBackoffMs) / sizeof(kBackoffMs[0]);
 
 const char* const kSettingKeys[] = {"name", "server", "token", "talk_mode", "volume", "brightness", "screen_timeout", "battery_display", "battery_estimate", "language", "wifi_ssid", "wifi_pass",
-                                    "face_down_sleep", "clock", "time_format", "touch_wake", "battery_alert", "battery_alert_sound", "charging_notice", "charging_sound", "charged_notice", "charged_sound", "double_home", "wake_talk", "touch_talk", "profile_grid", "wifi_deep_sleep", "animation", "sd_log"};
+                                    "face_down_sleep", "clock", "time_format", "touch_wake", "battery_alert", "battery_alert_sound", "charging_notice", "charging_sound", "charged_notice", "charged_sound", "double_home", "wake_talk", "touch_talk", "profile_grid", "wifi_deep_sleep", "animation", "companion_face", "sd_log"};
 
 // NVS limits storage keys to 15 characters; keep the public setting name unchanged.
 std::string_view setting_storage_key(std::string_view key) {
@@ -266,6 +268,7 @@ void App::load_settings() {
   touch_talk_ = !profile_.talk_key || setting("touch_talk", "on") != "off";
   wifi_deep_sleep_ = setting("wifi_deep_sleep", "on") != "off";
   animation_ = setting("animation", "on") != "off";
+  companion_face_ = setting("companion_face", "off") == "on";
   sd_log_ = setting("sd_log", "off") == "on";
   {
     const int grid = std::atoi(setting("profile_grid", "9").c_str());
@@ -1584,6 +1587,47 @@ void App::h_dashboard(const json::Value& m) {
       out.value = text("title");
       out.text = text("text");
       if (out.value.empty()) continue;
+    } else if (kind == "chart" || (kind == "headline" && !w["unit"].as_string().empty())) {
+      // A chart is normally kind "chart"; a gateway on the previous plugin drops unknown kinds,
+      // so the host stores it as a headline with the packed bars/base64 in `unit`, which passes.
+      out.kind = Widget::Kind::Chart;
+      out.value = text("title");
+      out.text = text("text");
+      if (out.value.empty()) continue;
+      const json::Value& bars = w["bars"];
+      for (size_t k = 0; bars.is_array() && k < bars.size() && out.bars.size() < kWidgetBars; ++k) {
+        out.bars.push_back(static_cast<uint8_t>(std::clamp<double>(bars[k].as_number(0), 0, 100)));
+      }
+      if (out.bars.empty()) {
+        // A gateway running the previous plugin drops `bars`; the heights are packed as 4-bit
+        // levels, base64-encoded, in `unit` (one byte per two bars, high nibble first).
+        const std::string encoded = w["unit"].as_string();
+        auto b64 = [](char c) -> int {
+          if (c >= 'A' && c <= 'Z') return c - 'A';
+          if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+          if (c >= '0' && c <= '9') return c - '0' + 52;
+          if (c == '+') return 62;
+          if (c == '/') return 63;
+          return -1;
+        };
+        for (size_t i = 0; i + 3 < encoded.size() && out.bars.size() < kWidgetBars; i += 4) {
+          const int a = b64(encoded[i]), b = b64(encoded[i + 1]), c = b64(encoded[i + 2]), d = b64(encoded[i + 3]);
+          if (a < 0 || b < 0 || c < 0 || d < 0) break;
+          const uint32_t triple = (static_cast<uint32_t>(a) << 18) | (static_cast<uint32_t>(b) << 12) |
+                                  (static_cast<uint32_t>(c) << 6) | static_cast<uint32_t>(d);
+          const uint8_t bytes[3] = {static_cast<uint8_t>((triple >> 16) & 0xff),
+                                    static_cast<uint8_t>((triple >> 8) & 0xff),
+                                    static_cast<uint8_t>(triple & 0xff)};
+          for (uint8_t byte : bytes) {
+            for (int shift : {4, 0}) {
+              if (out.bars.size() >= kWidgetBars) break;
+              const int level = (byte >> shift) & 0x0f;
+              out.bars.push_back(static_cast<uint8_t>((level * 100 + 7) / 15));
+            }
+          }
+        }
+      }
+      if (out.bars.empty()) continue;
     } else {
       continue;  // a kind a later firmware draws
     }
@@ -2950,6 +2994,7 @@ void App::update_model() {
   m.settings_hold = settings_hold_live();
   m.timer_permille = timer_permille();
   m.animate = animation_;
+  m.companion_face = companion_face_;
   m.progress_permille = -1;
   m.flash = false;
   m.battery = m.face_battery = -1;
@@ -3588,6 +3633,8 @@ std::string App::console(std::string_view raw) {
       return "@error wifi_deep_sleep must be on or off";
     if (key == "animation" && !value.empty() && value != "on" && value != "off")
       return "@error animation must be on or off";
+    if (key == "companion_face" && !value.empty() && value != "on" && value != "off")
+      return "@error companion_face must be on or off";
     if (key == "sd_log" && !value.empty() && value != "on" && value != "off")
       return "@error sd_log must be on or off";
     if (key == "profile_grid" && !value.empty() && value != "4" && value != "6" && value != "9" && value != "16")

@@ -69,10 +69,12 @@ struct Widget {
     Progress,  // `percent` large over a bar
     List,      // `items`, one per line
     Headline,  // `value` (the title) over `text`
+    Chart,     // `value` (the title), `text` and a bar chart from `bars`
   };
   Kind kind = Kind::Value;
   std::string label, value, unit, text;
   std::vector<std::string> items;
+  std::vector<uint8_t> bars;          // Chart: bar heights, 0..100
   uint8_t percent = 0;
   DashRow::Tone tone = DashRow::Tone::Dim;  // Dim: no state, the plain colours
 };
@@ -174,6 +176,7 @@ struct UiModel {
   // so far; while updating, of the firmware image received (1000 while restarting). -1: none.
   int16_t progress_permille = -1;
   bool animate = true;     // the `animation` setting: the ring's comet and the Updating screen move
+  bool companion_face = false;  // the `companion_face` setting: Pip blob instead of the default mascot
   bool flash = false;  // Screen::Alarm: the green half of a beep cycle
   // Screen::Clock: the time and the date as the app formats them, and the minute
   // that picks the burn-in shift. The face's text changes once a minute; on a round
@@ -188,6 +191,8 @@ struct UiLayout {
   int top_h = 0, header_h = 0, bottom_h = 0;
   int title_w = 0;  // width of the settings hold target in the top band
   int body_cols = 0, body_rows = 0;
+  int content_pad = 0;  // side inset of content, clear of a rounded glass corner
+  int header_pad = 0;   // side inset of the header, where the corner arc is widest
   int main_y = 0, main_h = 0;  // area between the bars (used for images)
   int hero_cols = 0;  // characters per hero caption line
   int name_cols = 0;  // hero headline characters in a name panel, clear of its marker
@@ -368,6 +373,13 @@ class Ui {
   };
   HeroGeom hero_geom(const UiModel& m) const;
   void draw_hero(Canvas& c, const UiModel& m);
+  void draw_pip(Canvas& c, const UiModel& m, const HeroGeom& g) const;
+  mutable std::vector<uint16_t> pip_body_;      // cached shaded orb, keyed by size
+  mutable int pip_body_size_ = 0;
+  mutable std::vector<uint16_t> pip_fx_rgb_;    // cached antialiased eyes/mouth overlay
+  mutable std::vector<uint8_t> pip_fx_a_;
+  mutable uint32_t pip_fx_key_ = 0;
+  mutable int pip_fx_w_ = 0, pip_fx_h_ = 0;
   // Rows [y0, y1) that hero animations may touch for this screen, given the expression and the
   // frame drawn last: a changed expression takes its mark and mouth with it, and a step of the
   // mark alone leaves the eyes out.
@@ -409,6 +421,15 @@ class Ui {
   mascot::Expression hero_expression_ = mascot::Expression::Neutral;
   mascot::Frame hero_frame_ = mascot::Frame::Idle;
   bool valid_ = false;
+  // Settings rows cache: when only the selected row's value/level changes (slider drag or
+  // toggle), redraw just that row instead of flushing the whole content band.
+  bool settings_cache_ = false;
+  uint32_t settings_stable_ = 0;
+  std::vector<std::string> settings_last_values_;
+  std::vector<uint8_t> settings_last_levels_;
+  // The selected row's description wraps once per settings frame, not once per banded window.
+  mutable std::string settings_desc_key_;
+  mutable std::vector<std::string> settings_desc_cache_;
   // frame timing (measure)
   FrameStats* stats_ = nullptr;
   System* clock_ = nullptr;

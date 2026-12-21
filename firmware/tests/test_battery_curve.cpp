@@ -459,6 +459,35 @@ TEST("AXP2101: with a curve, the percent comes from it on battery and from the g
   CHECK_EQ(power.read()->battery_percent, uint8_t(100));
 }
 
+TEST("AXP2101: a call's sagging samples don't drop the percent; the resting reading still counts") {
+  std::array<uint8_t, 256> regs{};
+  regs[0x00] = 0x08;  // battery, no USB
+  regs[0x01] = 0x45;  // discharging, not charging
+  regs[0x18] = 0x0a;  // gauge on
+  regs[0x30] = 0x03;  // voltage ADC on
+  regs[0x34] = 0x10;  // 4110 mV: 100% on the 2.06 curve
+  regs[0x35] = 0x0e;
+  hg::Axp2101 power(
+      [&](uint8_t reg, uint8_t* out, size_t n) {
+        for (size_t i = 0; i < n; ++i) out[i] = regs[reg + i];
+        return true;
+      },
+      [&](uint8_t, uint8_t) { return true; });
+  power.use_curves(hg::kAmoled206Curve);
+  for (int i = 0; i < 12; ++i) CHECK_EQ(power.read()->battery_percent, uint8_t(100));
+  // A call pulls the cell to 4000 mV; without the hint that is ~84%.
+  regs[0x34] = 0x0f;  // 4000 mV
+  regs[0x35] = 0xa0;
+  power.set_load_hint(true);
+  for (int i = 0; i < 12; ++i) CHECK_EQ(power.read()->battery_percent, uint8_t(100));
+  // Back at rest the cell really is at 4050 mV now: the percent follows that.
+  power.set_load_hint(false);
+  regs[0x34] = 0x0f;  // 4050 mV
+  regs[0x35] = 0xd2;
+  for (int i = 0; i < 12; ++i) power.read();
+  CHECK_EQ(power.read()->battery_percent, uint8_t(90));
+}
+
 TEST("charge curve: replaying the charge from empty, it never falls and tracks the charge added") {
   const Replay r = replay_charge(kChargeFromEmpty, sizeof(kChargeFromEmpty) / sizeof(kChargeFromEmpty[0]), kChargeDone);
   CHECK(!r.fell);
@@ -484,14 +513,24 @@ TEST("charge curve: plugging in never drops below what battery showed; it holds 
   CHECK_EQ(percent.update(4190, Charge::Done, std::nullopt), uint8_t(100));
 }
 
-TEST("charge curve: a top-up after charging is done keeps showing 100; unplugging starts afresh") {
+TEST("charge curve: a top-up after charging is done keeps showing 100; unplugging a full cell holds near full against load sag") {
   hg::BatteryPercent percent(hg::kAmoled175cCurve, hg::kAmoled175cChargeCurve);
   CHECK_EQ(percent.update(4190, Charge::Done, std::nullopt), uint8_t(100));
   // Left on USB, the PMIC tops the cell up again once it sags: the charge curve
   // alone would read about 83 here.
   for (int i = 0; i < 12; ++i) CHECK_EQ(percent.update(4120, Charge::Charging, std::nullopt), uint8_t(100));
   CHECK_EQ(percent.update(4195, Charge::Done, std::nullopt), uint8_t(100));
-  CHECK_EQ(percent.update(4050, Charge::Discharging, std::nullopt), uint8_t(94));  // the discharge curve, not held at 100
+  // The first minute after unplugging keeps the charger's resting voltage in the
+  // median, so a sagging sample under load does not jump the percent down.
+  CHECK_EQ(percent.update(4050, Charge::Discharging, std::nullopt), uint8_t(100));
+  for (int i = 0; i < 12; ++i) percent.update(4050, Charge::Discharging, std::nullopt);
+  CHECK_EQ(percent.update(4050, Charge::Discharging, std::nullopt), uint8_t(94));  // settles on the discharge curve
+}
+
+TEST("battery curve: unplugging the 2.06 at full holds near full through the initial screen load") {
+  hg::BatteryPercent percent(hg::kAmoled206Curve);
+  for (int i = 0; i < 12; ++i) CHECK_EQ(percent.update(4119, Charge::Done, std::nullopt), uint8_t(100));
+  CHECK_EQ(percent.update(4050, Charge::Discharging, std::nullopt), uint8_t(100));  // not 90 from one sagging reading
 }
 
 TEST("charge curve: the 1.75C charge table rises monotonically from empty to 99") {

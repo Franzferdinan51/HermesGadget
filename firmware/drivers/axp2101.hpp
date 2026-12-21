@@ -16,8 +16,14 @@ class Axp2101 final : public Power {
   using Write = std::function<bool(uint8_t, uint8_t)>;
   Axp2101(Read read, Write write) : read_(std::move(read)), write_(std::move(write)) {}
   std::optional<PowerStatus> read() override;
+  void set_load_hint(bool high_load) override { high_load_ = high_load; }
   bool power_off() override;
   bool enable_aldo1_3v3();  // Only for boards whose audio circuit requires this rail.
+  // The 2.06's cell is small (~150 mAh); the AXP2101 power-on default 200 mA
+  // charge / 125 mA termination stops it early. Use 25 mA precharge, 100 mA
+  // charge and 25 mA termination so the charger tops it up instead of ending
+  // early; preserves the CV target (4.2 V).
+  bool configure_small_cell_charge();
   // The power key, for boards where only the PMIC sees it. Enabling changes the
   // interrupt registers only, and drops a press latched before it.
   bool enable_key_press();
@@ -34,6 +40,7 @@ class Axp2101 final : public Power {
   Read read_;
   Write write_;
   std::optional<BatteryPercent> percent_;
+  bool high_load_ = false;
 };
 
 }  // namespace hg

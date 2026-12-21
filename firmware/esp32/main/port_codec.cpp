@@ -117,8 +117,11 @@ bool CodecAudio::begin(const CodecAudioConfig& cfg, i2c_master_bus_handle_t bus)
     ESP_LOGE(TAG, "I2S setup failed");
     return false;
   }
-  i2s_channel_enable(tx_);
-  i2s_channel_enable(rx_);
+  // esp_codec_dev_open() enables each channel through its own state tracking. Enabling
+  // them here as well leaves its out_enable/in_enable flags false while the I2S channels
+  // are already running, so the later open calls disable an "unopened" channel and log
+  // `i2s_common: i2s_channel_disable(...): the channel has not been enabled yet`.
+  // Let the codec driver own the enable/disable state instead.
 
   audio_codec_i2s_cfg_t i2s_cfg = {};
   i2s_cfg.port = port;

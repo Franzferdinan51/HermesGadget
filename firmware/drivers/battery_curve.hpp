@@ -71,11 +71,13 @@ inline constexpr Curve kAmoled175cChargeCurve{kAmoled175cChargePoints,
 // the time left until shutdown; voltage = median of the 11 readings (30 s apart)
 // around that time; 0 = the last minute before shutdown. 100 is the first reading
 // after unplugging (4126 mV; the cell read 4155 half a minute later), so a full
-// cell shows 100 from the start and up to 4 high in the first 20 minutes. Over the
-// same run the AXP2101's gauge read 25% with 42% left and 0% 11 minutes before
-// shutdown. No charge curve: charging shows the gauge.
+// cell shows 100 from the start and up to 4 high in the first 20 minutes. The
+// full plateau starts at 4110 mV so the resting voltage at the end of a charge
+// (about 4119 mV) reads 100 instead of 98. Over the same run the AXP2101's gauge
+// read 25% with 42% left and 0% 11 minutes before shutdown. No charge curve:
+// charging shows the gauge.
 inline constexpr CurvePoint kAmoled206Points[] = {
-    {4126, 100}, {4112, 95}, {4050, 90}, {3964, 80}, {3863, 70}, {3775, 60}, {3709, 50}, {3654, 40},
+    {4110, 100}, {4050, 90}, {3964, 80}, {3863, 70}, {3775, 60}, {3709, 50}, {3654, 40},
     {3610, 30},  {3547, 20}, {3508, 15}, {3479, 10}, {3385, 5},  {3216, 2},  {3054, 0},
 };
 inline constexpr Curve kAmoled206Curve{kAmoled206Points, sizeof(kAmoled206Points) / sizeof(kAmoled206Points[0])};
@@ -109,7 +111,8 @@ inline constexpr Curve kStopWatchChargeCurve{kStopWatchChargePoints,
 // What the device shows, from readings every few seconds, with the median of the
 // last kWindow voltages (about a minute) on the curve for the direction of flow:
 // - on battery, the discharge curve, never rising: a lighter load lifts the
-//   voltage, not the charge;
+//   voltage, not the charge; the median window carries across unplugging a
+//   charged cell so the load sag on unplug does not read as a sudden drop;
 // - charging, the charge curve (or, without one, the PMIC's gauge), never falling
 //   and at most 99 (the curve's top); it starts no lower than what battery showed before plugging in,
 //   while the voltage is still climbing;
@@ -121,10 +124,19 @@ class BatteryPercent {
 
   enum class Charge { Discharging, Charging, Done };
 
+  // The last value shown, for a caller that skips a heavily loaded sample.
+  std::optional<uint8_t> shown() const { return shown_; }
+
   uint8_t update(uint16_t mv, Charge charge, std::optional<uint8_t> gauge) {
     if (charge == Charge::Done) {
       flow_ = Flow::Full;
       shown_ = 100;
+      // Keep the charger's resting voltage in the window: if the cell is
+      // unplugged next, the discharge curve starts from this voltage rather
+      // than from one sagging sample under load.
+      for (size_t i = 0; i < kWindow; ++i) window_[i] = mv;
+      count_ = kWindow;
+      next_ = 0;
       return 100;
     }
     const Flow flow = charge == Charge::Charging ? Flow::In : Flow::Out;
@@ -135,10 +147,11 @@ class BatteryPercent {
     }
     if (flow != flow_) {
       // Plugging in keeps what battery showed as a floor, and a top-up after
-      // charge done keeps 100; unplugging starts afresh.
+      // charge done keeps 100; unplugging a charged cell keeps the voltage
+      // window so the immediate load sag is not shown as a drop.
       if (!(flow == Flow::In && (flow_ == Flow::Out || flow_ == Flow::Full))) shown_.reset();
+      if (!(flow == Flow::Out && flow_ == Flow::Full)) count_ = 0;
       flow_ = flow;
-      count_ = 0;
     }
     window_[next_] = mv;
     next_ = (next_ + 1) % kWindow;

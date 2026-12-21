@@ -1,9 +1,11 @@
 // How deeply Wi-Fi may sleep, apart from ESP-IDF so it can be tested on the host
 // (firmware/esp32/main/port_wifi.cpp). With modem sleep the access point holds
 // downlink frames until the station wakes, so audio arrives in bursts that leave
-// the speaker short and then overflow it. Modem sleep stays on only on battery and
-// outside a turn. The battery reading is refreshed every 5 s; a turn starting or
-// ending applies at once, so the radio is fully awake before the reply arrives.
+// the speaker short and then overflow it. Modem sleep stays on only on battery,
+// and is off only while a turn is sending or receiving audio; waiting for the
+// reply after the recording is sent uses minimum modem sleep. The battery reading
+// is refreshed every 5 s; a turn starting or ending applies at once, so the radio
+// is fully awake before the reply audio arrives.
 //
 // Dozing (screen dark, idle, on battery: App::dozing) with no frame from Hermes
 // but its heartbeat ping for kQuietMs, the radio sleeps deeper: it wakes every

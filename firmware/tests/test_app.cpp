@@ -575,6 +575,7 @@ TEST("app: a turn lasts from TALK until the reply has finished playing") {
   CHECK(!r.app.in_turn());
   r.app.on_button(hg::Button::Talk, true);
   CHECK(r.app.in_turn());
+  CHECK(r.app.wifi_turn_active());  // listening: the recording is going up
   std::vector<int16_t> pcm(1600, 1000);
   for (int i = 0; i < 6; ++i) {
     r.app.on_mic_samples(pcm.data(), pcm.size());
@@ -582,17 +583,21 @@ TEST("app: a turn lasts from TALK until the reply has finished playing") {
   }
   r.app.on_button(hg::Button::Talk, false);
   CHECK(r.app.in_turn());  // waiting for the reply
+  CHECK(!r.app.wifi_turn_active());  // recording sent: modem sleep can return while Hermes thinks
   r.server(R"({"type":"turn.start","turn":"a1"})");
   r.server(R"({"type":"audio.start","stream":5,"rate":16000,"format":"pcm16"})");
+  CHECK(r.app.wifi_turn_active());  // reply audio is arriving
   r.server(R"({"type":"reply","turn":"a1","text":"It is sunny."})");
   r.server(R"({"type":"turn.end","turn":"a1","outcome":"success"})");
   r.server(R"({"type":"audio.end","stream":5})");
   r.fake.spk_draining = true;
   r.advance(200);
   CHECK(r.app.in_turn());  // the text is done, the last audio is still playing
+  CHECK(r.app.wifi_turn_active());
   r.fake.spk_draining = false;
   r.advance(200);
   CHECK(!r.app.in_turn());
+  CHECK(!r.app.wifi_turn_active());
 }
 
 TEST("app: a reply that arrives on its own is a turn while it plays, and a lost connection ends one") {
@@ -1778,7 +1783,7 @@ void wait_quietly(Rig& r, uint32_t ms) {
 }
 }  // namespace
 
-TEST("app: once Hermes starts the turn, Thinking waits with the screen lit through a long task") {
+TEST("app: once Hermes starts the turn, Thinking waits with the screen lit but dimmed through a long task") {
   Rig r(Rig::touch_profile());
   r.fake.backlight = true;
   r.bring_online(true);
@@ -1787,11 +1792,12 @@ TEST("app: once Hermes starts the turn, Thinking waits with the screen lit throu
   r.server(R"({"type":"turn.start","turn":"a1"})");
   wait_quietly(r, 10 * 60000);  // ten minutes without a status phrase
   CHECK(r.app.screen() == hg::Screen::Thinking);
-  CHECK_EQ(r.fake.brightness, 100);
+  CHECK_EQ(r.fake.brightness, 10);  // dimmed after half the timeout, not dark
   r.server(R"({"type":"reply","turn":"a1","text":"Done at last."})");
   r.server(R"({"type":"turn.end","turn":"a1","outcome":"success"})");
   r.advance(200);
   CHECK(r.app.screen() == hg::Screen::Ready);
+  CHECK_EQ(r.fake.brightness, 100);  // the reply brings the light back
   CHECK_EQ(r.app.model().body, std::string("Done at last."));
 
   // A request Hermes never took up still gives up after three minutes.
@@ -6372,7 +6378,7 @@ TEST("profiles: the 2.06 and the round 1.75 show the grid asked for; few profile
   }
 }
 
-TEST("profiles: a swipe from right to left on Ready opens the grid at the current profile's page; on the grid it turns the page") {
+TEST("profiles: a swipe from left to right on Ready opens the grid at the current profile's page; on the grid it turns the page") {
   hg::DeviceProfile p = Rig::touch_profile();
   Rig r(p);
   r.fake.make_panel(410, 486, false);
@@ -6389,29 +6395,29 @@ TEST("profiles: a swipe from right to left on Ready opens the grid at the curren
     touch.update(false, 0, 0, r.fake.clock);
   };
   CHECK(r.app.profile_swipe_opens());
-  swipe(120);  // from left to right: nothing
+  swipe(-120);  // from right to left: nothing (no widgets yet)
   CHECK(!r.app.profile_picker_open());
   CHECK(!r.fake.mic_on);
-  swipe(-120);
+  swipe(120);   // the 2.06 gesture axis opens the grid for a left-to-right swipe
   CHECK(r.app.profile_picker_open());
   CHECK(!r.fake.mic_on);
   CHECK_EQ(r.app.model().scroll, 8);
-  swipe(-120);  // the next page comes in from the right
+  swipe(120);  // the next page comes in from the right
   CHECK_EQ(r.app.model().scroll, 12);
-  swipe(-120);  // the last page: Settings alone
+  swipe(120);  // the last page: Settings alone
   CHECK_EQ(r.app.model().scroll, 16);
-  swipe(-120);  // and wraps around
+  swipe(120);  // and wraps around
   CHECK_EQ(r.app.model().scroll, 0);
-  swipe(120);
+  swipe(-120);
   CHECK_EQ(r.app.model().scroll, 16);
-  swipe(-30);  // too short: nothing, and no profile picked
+  swipe(30);  // too short: nothing, and no profile picked
   CHECK_EQ(r.app.model().scroll, 16);
-  swipe(30, 120);  // more down than sideways: a swipe down closes the grid
+  swipe(-30, 120);  // more down than sideways: a swipe down closes the grid
   CHECK(!r.app.profile_picker_open());
   CHECK(r.fake.last("profile.select") == nullptr);
 
   // A tap on a cell asks Hermes for that profile and goes back to Ready.
-  swipe(-120);
+  swipe(120);
   CHECK(r.app.profile_picker_open());
   auto [x, y] = row_point(r, 10);
   CHECK(x >= 0);
@@ -10897,31 +10903,31 @@ TEST("widgets: a lost connection forgets them, and an unpaired device never open
   CHECK(!unpaired.app.widgets_open());
 }
 
-TEST("widgets: touch opens them with a swipe from left to right, pages both ways and closes with a swipe down") {
+TEST("widgets: touch opens them with a swipe from right to left, pages both ways and closes with a swipe down") {
   Rig r(Rig::touch_profile());
   r.bring_online_with_profiles();
   hg::TouchGestures touch(r.app);
-  swipe(r, touch, 60, 120, 140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
   CHECK(r.app.screen() == hg::Screen::Ready);  // no widgets yet: the swipe does nothing
   r.server(kWidgets);
-  swipe(r, touch, 60, 120, 140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
   CHECK(r.app.screen() == hg::Screen::Widget);
   CHECK_EQ(int(r.app.model().widget_index), 0);
   CHECK(r.fake.last("audio.start") == nullptr);  // a swipe never records
-  swipe(r, touch, 60, 120, 140, -8);
+  swipe(r, touch, 200, 120, -140, -8);
   CHECK_EQ(int(r.app.model().widget_index), 1);
-  swipe(r, touch, 200, 120, -140, 4);  // right to left: back one
+  swipe(r, touch, 60, 120, 140, 4);  // left to right: back one
   CHECK_EQ(int(r.app.model().widget_index), 0);
-  swipe(r, touch, 200, 120, -140, 4);  // and from the first, the Ready screen, not the profile grid
+  swipe(r, touch, 60, 120, 140, 4);  // and from the first, the Ready screen, not the profile grid
   CHECK(r.app.screen() == hg::Screen::Ready);
   CHECK(!r.app.profile_picker_open());
 
   // The other gestures on Ready are what they were.
-  swipe(r, touch, 200, 120, -140, 4);
+  swipe(r, touch, 60, 120, 140, 4);  // left to right opens the profile grid
   CHECK(r.app.profile_picker_open());
   swipe(r, touch, 160, 60, 4, 140);
   CHECK(r.app.screen() == hg::Screen::Ready);
-  swipe(r, touch, 60, 120, 140, 6);  // the grid's own sideways swipe turned no widget page meanwhile
+  swipe(r, touch, 200, 120, -140, 6);  // the grid's own sideways swipe turned no widget page meanwhile
   CHECK_EQ(int(r.app.model().widget_index), 0);
   CHECK(r.app.screen() == hg::Screen::Widget);
 
@@ -10930,18 +10936,18 @@ TEST("widgets: touch opens them with a swipe from left to right, pages both ways
   CHECK(r.app.screen() == hg::Screen::Ready);
   swipe(r, touch, 160, 60, 4, 140);
   CHECK(r.app.screen() == hg::Screen::Dashboard);
-  swipe(r, touch, 60, 120, 140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
   CHECK(r.app.screen() == hg::Screen::Dashboard);  // no widgets from the list
   swipe(r, touch, 160, 60, 4, 140);
 
   // Past the last widget the Ready screen comes back.
-  for (int i = 0; i < 4; ++i) swipe(r, touch, 60, 120, 140, 6);
+  for (int i = 0; i < 4; ++i) swipe(r, touch, 200, 120, -140, 6);
   CHECK_EQ(int(r.app.model().widget_index), 3);
-  swipe(r, touch, 60, 120, 140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
   CHECK(r.app.screen() == hg::Screen::Ready);
 
   // A hold on a widget talks, as it does on Ready.
-  swipe(r, touch, 60, 120, 140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
   CHECK(r.app.screen() == hg::Screen::Widget);
   touch.update(true, 160, 120, r.fake.clock);
   r.advance(150);
@@ -10981,8 +10987,8 @@ TEST("widgets: left open at rest, the clock takes turns with them, dimmed, and a
   CHECK_EQ(r.app.console("set clock 5"), std::string("@ok clock"));
   r.server(kWidgets);
   hg::TouchGestures touch(r.app);
-  swipe(r, touch, 60, 120, 140, 6);
-  swipe(r, touch, 60, 120, 140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
   CHECK_EQ(int(r.app.model().widget_index), 1);
   CHECK_EQ(r.fake.brightness, 100);
   r.advance(6000);
@@ -11083,7 +11089,7 @@ TEST("widgets: once the widgets are gone, the resting clock moves by its own min
   CHECK_EQ(r.app.console("set clock 5"), std::string("@ok clock"));
   r.server(kWidgets);
   hg::TouchGestures touch(r.app);
-  swipe(r, touch, 60, 120, 140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
   r.advance(6000);
   CHECK(r.app.model().widget_rest);
   CHECK(r.app.model().shift_step >= 0);  // the round of turns sets the shift
@@ -11215,7 +11221,7 @@ TEST("widgets: a swipe down closes them with swipe-to-cancel off, and records no
   hg::TouchGestures::Config cfg;
   cfg.swipe_cancel = false;
   hg::TouchGestures touch(r.app, cfg);
-  swipe(r, touch, 60, 120, 140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
   CHECK(r.app.screen() == hg::Screen::Widget);
   const std::string hint = r.app.model().hint;
   swipe(r, touch, 160, 60, 4, 140);
@@ -11231,8 +11237,8 @@ TEST("widgets: under a question a sideways swipe does nothing, and the widgets a
   r.bring_online(true);
   r.server(kWidgets);
   hg::TouchGestures touch(r.app);
-  swipe(r, touch, 60, 120, 140, 6);
-  swipe(r, touch, 60, 120, 140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
+  swipe(r, touch, 200, 120, -140, 6);
   CHECK_EQ(int(r.app.model().widget_index), 1);
   r.server(R"({"type":"prompt","id":"q","title":"Allow?","text":"rm -rf build"})");
   CHECK(r.app.screen() == hg::Screen::Prompt);

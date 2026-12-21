@@ -299,6 +299,7 @@ void App::dismiss_battery_alert() {
 
 void App::power_tick() {
   if (hal_.power && (!power_read_at_ || now() - power_read_at_ >= 5000)) {
+    hal_.power->set_load_hint(in_turn() || speaking());
     power_status_ = hal_.power->read();
     power_read_at_ = now();
     sensors_dirty_ = true;
@@ -329,8 +330,8 @@ void App::power_tick() {
   if (hal_.power && now() - power_key_polled_at_ >= kPowerKeyPollMs) {
     power_key_polled_at_ = now();
     if (hal_.power->take_key_press()) on_power_key();
-    // Dozing needs the battery to be the only supply; check as often as the key
-    // while the screen is dark, so plugging in ends a doze within ~100 ms.
+    // Dozing needs the battery to be the only supply; check the PMIC while the screen
+    // is dark, so plugging in ends a doze within one doze wait (about 0.5 s).
     if (display_sleeping_) {
       const auto external = hal_.power->external_power();
       on_battery_ = external.has_value() && !*external;
@@ -350,8 +351,26 @@ void App::power_tick() {
     // Something for the user wakes the screen. A connection still settling keeps a
     // lit screen lit, but leaves a dark one dark: Wi-Fi coming and going (a commute)
     // must not turn the screen on and leave it on.
+    // Waiting for Hermes can take a while: let it dim after half the timeout,
+    // without sleeping or counting as activity, and brighten when the reply arrives.
+    const bool waiting = mode_ == Mode::Thinking && !recording_unsent();
     if (busy || (!settled && !display_sleeping_)) {
-      wake_display();
+      if (waiting && !display_sleeping_) {
+        // Once dimmed, keep the idle timer fresh: whatever ends the wait (a
+        // reply, a notice, an error) gets its full timeout from then.
+        if (display_dimmed_) {
+          activity_at_ = now();
+        } else {
+          const uint32_t elapsed = now() - activity_at_;
+          if (screen_timeout_ms_ && elapsed >= screen_timeout_ms_ / 2) {
+            display_dimmed_ = true;
+            apply_backlight();
+            activity_at_ = now();
+          }
+        }
+      } else {
+        wake_display();
+      }
     } else if (ringing) {
       if (display_sleeping_ || display_dimmed_) wake_display();
     } else if (idle && screen_timeout_ms_) {

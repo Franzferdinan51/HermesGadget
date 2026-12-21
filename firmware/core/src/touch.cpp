@@ -89,7 +89,10 @@ void TouchGestures::update(bool touching, int x, int y, uint32_t now_ms) {
     return;
   }
 
-  const int dx = x - x0_, dy = y - y0_;
+  // Tap coordinates stay raw (the FT3168 matches the drawn screen), but the sideways
+  // swipe side is flipped so a swipe starting on the right opens the widgets and steps
+  // forward; inverting dx only keeps taps accurate in the profile grid and settings.
+  const int dx = x0_ - x, dy = y - y0_;
   const bool swiped_down = (cfg_.swipe_cancel || app_.settings_open() || app_.wifi_setup_open() ||
                            app_.phone_pairing_open() || app_.profile_picker_open() || app_.choice_touch_live() || app_.widgets_showing()) &&
                           dy >= cfg_.swipe_px && std::abs(dx) < dy;

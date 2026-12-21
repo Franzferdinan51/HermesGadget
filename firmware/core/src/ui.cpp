@@ -285,7 +285,375 @@ void draw_face(Canvas& c, int x, int y, const mascot::Bitmap& b, const mascot::F
 
 // Everything that changes hero pixels between frames, and nothing else, so
 // a still mascot never triggers a redraw.
+// Pip, the companion blob face on the talk screens (`companion_face` setting). Its pose is
+// derived from the same 10 Hz `frame` as the mascot; the key changes only when something moves,
+// so the watch redraws the blob at a few frames a second rather than every tick.
+enum class PipExpr : uint8_t { Neutral, Listening, Thinking, Speaking, Happy, Confused, Alert, Sleepy };
+
+struct PipPose {
+  PipExpr expr = PipExpr::Neutral;
+  int16_t gaze_x = 0, gaze_y = 0;  // thousandths of the face size
+  int16_t eye_open = 1000;         // 1000 = open; 120 = a thin closed line
+  int16_t mouth_open = 0;          // 0 = quiet, 900 = wide open
+  int16_t shear = 0;               // body tilt in thousandths per head-height
+  int8_t breath = 0;               // squash in pixels
+  bool smile = false;
+
+  uint32_t key() const {
+    return Hash().val(static_cast<int>(expr)).val(gaze_x).val(gaze_y).val(eye_open).val(mouth_open)
+        .val(shear).val(breath).val(smile).get();
+  }
+};
+
+bool pip_active(const UiModel& m) {
+  // The setting wins over a profile avatar: it is the explicit switch between Pip and the
+  // default agent icon/face on the talk screens.
+  if (!m.companion_face) return false;
+  switch (m.screen) {
+    case Screen::Ready:
+    case Screen::Listening:
+    case Screen::Thinking:
+    case Screen::Responding: return true;
+    default: return false;
+  }
+}
+
+PipExpr pip_expr(const UiModel& m) {
+  switch (m.screen) {
+    case Screen::Listening: return PipExpr::Listening;
+    case Screen::Thinking: return PipExpr::Thinking;
+    case Screen::Responding: return m.speaking ? PipExpr::Speaking : PipExpr::Neutral;
+    case Screen::Ready:
+      switch (m.expression) {
+        case mascot::Expression::Happy: return PipExpr::Happy;
+        case mascot::Expression::Confused: return PipExpr::Confused;
+        case mascot::Expression::Alert: return PipExpr::Alert;
+        case mascot::Expression::Sleepy: return PipExpr::Sleepy;
+        default: return PipExpr::Neutral;
+      }
+    default: return PipExpr::Neutral;
+  }
+}
+
+PipPose pip_pose(const UiModel& m) {
+  PipPose p;
+  p.expr = pip_expr(m);
+  const uint32_t f = m.frame;
+  const bool anim = m.animate;
+  // Saccades every 1.2-1.4 s, eased over two frames; the 10 Hz frame keeps it cheap.
+  static constexpr int16_t kGaze[8][2] = {{0, 0}, {420, -260}, {780, 0}, {-560, 130},
+                                          {-780, 0}, {230, 360}, {0, -400}, {-270, -310}};
+  if (anim) {
+    if (p.expr == PipExpr::Thinking) {
+      p.gaze_x = 420;
+      p.gaze_y = -300;
+    } else if (m.screen == Screen::Responding) {
+      p.gaze_x = p.gaze_y = 0;
+    } else {
+      const int period = m.screen == Screen::Listening ? 14 : 12;
+      const int slot = static_cast<int>((f / period + (m.screen == Screen::Ready ? 2 : 0)) % 8);
+      const int prev = (slot + 7) % 8;
+      const int step = static_cast<int>(f % period);
+      int gx = kGaze[slot][0], gy = kGaze[slot][1];
+      if (step < 2) {
+        const int t = step + 1;  // 1/3, 2/3 of the way in: a quick eased glance
+        gx = kGaze[prev][0] + (gx - kGaze[prev][0]) * t / 3;
+        gy = kGaze[prev][1] + (gy - kGaze[prev][1]) * t / 3;
+      }
+      if (m.screen == Screen::Listening) {
+        gx /= 4;
+        gy /= 4;
+      } else {
+        gx = gx * 3 / 5;
+        gy = gy * 3 / 5;
+      }
+      p.gaze_x = static_cast<int16_t>(gx);
+      p.gaze_y = static_cast<int16_t>(gy);
+    }
+    // Slow breathing: one step every 0.5 s, a 4 s cycle, ±1 px.
+    static constexpr int8_t kBreath[8] = {0, -1, -1, 0, 1, 1, 0, 0};
+    p.breath = kBreath[(f / 5) % 8];
+  }
+  int open = 1000;
+  switch (p.expr) {
+    case PipExpr::Listening: open = 1080; break;
+    case PipExpr::Thinking: open = 620; break;
+    case PipExpr::Happy: open = 700; break;
+    case PipExpr::Confused: open = 900; break;
+    case PipExpr::Alert: open = 1180; break;
+    case PipExpr::Sleepy: open = 230; break;
+    default: break;
+  }
+  if (anim) {
+    // A soft blink over 3 frames, every ~5.3 s, with an occasional double blink.
+    const uint32_t bp = (f + 17) % 53;
+    int bf = 1000;
+    if (bp == 0 || bp == 2) bf = 520;
+    else if (bp == 1) bf = 110;
+    else if ((f / 53) % 3 == 0 && bp >= 13 && bp <= 15) bf = bp == 14 ? 110 : 560;
+    open = open * bf / 1000;
+    if (open < 110) open = 110;
+  }
+  p.eye_open = static_cast<int16_t>(open);
+  if (p.expr == PipExpr::Speaking && anim) {
+    p.mouth_open = ((f / 2) % 2) ? 820 : 260;  // lip-sync cadence, every 2 frames
+  } else if (p.expr == PipExpr::Speaking) {
+    p.mouth_open = 300;
+  } else if (p.expr == PipExpr::Alert) {
+    p.mouth_open = 520;
+  }
+  p.smile = p.expr == PipExpr::Happy;
+  if (anim) p.shear = static_cast<int16_t>(p.gaze_x / 28);
+  if (p.expr == PipExpr::Confused) p.shear = static_cast<int16_t>(p.shear + 55);
+  return p;
+}
+
+// A horizontal curve: `up` makes a smiling eye (∩), false a smile mouth (∪).
+void draw_pip_curve(Canvas& c, int cx, int cy, int w, int h, bool up, int stroke, uint16_t col) {
+  const int half = std::max(1, w / 2);
+  for (int i = -half; i <= half; ++i) {
+    const float t = static_cast<float>(i * i) / static_cast<float>(half * half);
+    const int dy = static_cast<int>(h * (1.0f - t));
+    c.fill_rect(cx + i, cy + (up ? -dy : dy) - stroke / 2, 2, stroke, col);
+  }
+}
+
+float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+// A higher-fidelity orb body, rendered once per face size into an SSS/analytic AA scatter buffer:
+// a pear-shaped bubble (superellipse + subtle organic wobble), dark glass gradient, inner ambient,
+// crisp lit rim, bounce light and a soft specular highlight. The background stays black, so the
+// cached sprite can be blitted without alpha. Nearly all of its pixels are very dark.
+void build_pip_body(std::vector<uint16_t>& out, int size) {
+  out.assign(static_cast<size_t>(size) * static_cast<size_t>(size), 0);
+  const float S = static_cast<float>(size);
+  const float c = S * 0.5f;
+  // Bubble silhouette: a pear-shaped superellipse — softer dome, fuller base. No transcendental
+  // shaping functions, so the one-time render stays quick on the S3.
+  const float rx = S * 0.435f, ry_top = S * 0.338f, ry_bot = S * 0.432f;
+  static constexpr uint8_t kDither[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  auto ch = [](float v) {
+    const int i = static_cast<int>(v + 0.5f);
+    return static_cast<uint8_t>(std::max(0, std::min(255, i)));
+  };
+  for (int y = 0; y < size; ++y) {
+    const float py = y + 0.5f - c;
+    for (int x = 0; x < size; ++x) {
+      const float px = x + 0.5f - c;
+      const float ry = py < 0 ? ry_top : ry_bot;
+      const float yn = py / ry;
+      const float sx = 1.0f + 0.100f * yn;  // narrower dome, fuller base: a bubble, not a disc
+      const float nx = px / (rx * sx);
+      const float ax = std::fabs(nx), ay = std::fabs(yn);
+      // n = 2.25 (top) or 2.5 (bottom) using square roots only.
+      float f, gx, gy;
+      if (py < 0) {
+        f = ax * ax + ay * ay;  // elliptical dome, softer than the fuller base
+        gx = 2.0f * ax * (nx < 0 ? -1.0f : 1.0f) / (rx * sx);
+        gy = 2.0f * ay * (yn < 0 ? -1.0f : 1.0f) / ry;
+      } else {
+        const float qx = std::sqrt(ax + 1e-6f);  // ax^0.5
+        const float qy = std::sqrt(ay + 1e-6f);
+        f = ax * ax * qx + ay * ay * qy;
+        gx = 2.5f * ax * qx * (nx < 0 ? -1.0f : 1.0f) / (rx * sx);
+        gy = 2.5f * ay * qy * (yn < 0 ? -1.0f : 1.0f) / ry;
+      }
+      const float din = (1.0f - f) / (std::sqrt(gx * gx + gy * gy) + 1e-6f);  // px inside
+      const float d = (kDither[y & 3][x & 3] - 7.5f) / 8.0f;
+      float R = 0, G = 0, B = 0;
+      if (din > 0) {
+        const float cov = clamp01((din + 0.5f) * 0.714f);
+        const float xn = px / rx;
+        const float ynz = py / ry_bot;
+        const float L = clamp01(0.52f - 0.34f * ynz - 0.17f * xn);  // upper-left key light
+        const float bl = L * L * (1.25f - 0.25f * L);              // ~L^1.25, cheap
+        R = 4.0f + 8.0f * bl + 14.0f * bl * bl;
+        G = 9.0f + 18.0f * bl + 28.0f * bl * bl;
+        B = 15.0f + 28.0f * bl + 42.0f * bl * bl;
+        // Soft ambient bloom just inside the edge (quadratic falloff).
+        const float it = clamp01(1.0f - din / (S * 0.10f));
+        const float inner = it * it * (0.18f + 0.82f * L);
+        R += 20.0f * inner;
+        G += 50.0f * inner;
+        B += 84.0f * inner;
+        // A darker lower interior gives the sphere volume.
+        const float low = clamp01((py / ry_bot - 0.15f) / 0.75f);
+        R *= 1.0f - 0.50f * low;
+        G *= 1.0f - 0.50f * low;
+        B *= 1.0f - 0.50f * low;
+        // Crisp glass rim with a dim lower-right bounce.
+        const float rt = clamp01(1.0f - std::fabs(din - 1.9f) / 3.2f);
+        const float rim = rt * rt * (3.0f - 2.0f * rt);
+        const float rimL = 0.18f + 0.82f * L;
+        const float bounce = clamp01(-0.45f * xn + 0.55f * ynz) * 0.55f;
+        const float rimAmt = rim * clamp01(0.25f + 0.75f * std::max(rimL, bounce));
+        const float rb = 0.30f + 0.70f * rimL;
+        R = R * (1.0f - 0.65f * rimAmt) + (128.0f * rb + 58.0f * bounce) * rimAmt;
+        G = G * (1.0f - 0.65f * rimAmt) + (184.0f * rb + 104.0f * bounce) * rimAmt;
+        B = B * (1.0f - 0.65f * rimAmt) + (232.0f * rb + 150.0f * bounce) * rimAmt;
+        // Soft elongated specular on the upper-left shoulder (quadratic falloff).
+        const float qx = px / S, qy = py / S;
+        const float hx = qx + 0.165f, hy = qy + 0.185f;
+        const float cr = 0.8525f, sr = -0.5227f;  // cos/sin(-0.55 rad)
+        const float ex = (hx * cr - hy * sr) / 0.215f;
+        const float ey = (hx * sr + hy * cr) / 0.095f;
+        const float st = clamp01(1.0f - (ex * ex + ey * ey));
+        const float spec = st * st * clamp01((din - 4.0f) / 10.0f) * 0.72f;
+        R = R * (1.0f - spec) + 132.0f * spec;
+        G = G * (1.0f - spec) + 188.0f * spec;
+        B = B * (1.0f - spec) + 238.0f * spec;
+        // A small sharp glint inside the soft highlight.
+        const float gx2 = (qx + 0.245f) / 0.050f, gy2 = (qy + 0.255f) / 0.024f;
+        const float gt = clamp01(1.0f - (gx2 * gx2 + gy2 * gy2) * 0.70f);
+        const float gl = gt * gt * 0.78f;
+        R += 135.0f * gl;
+        G += 182.0f * gl;
+        B += 220.0f * gl;
+        R *= cov;
+        G *= cov;
+        B *= cov;
+      } else {
+        const float dout = -din;
+        const float ht = clamp01(1.0f - dout / (S * 0.07f));
+        const float halo = ht * ht * 0.32f;
+        R = 28.0f * halo;
+        G = 78.0f * halo;
+        B = 124.0f * halo;
+      }
+      out[static_cast<size_t>(y) * size + x] = rgb565(ch(R + d), ch(G + d), ch(B + d));
+    }
+  }
+}
+
+// The eyes and mouth, rendered analytically with SDF coverage into a small alpha overlay.
+// This gives smooth antialiased ovals, a soft bloom around the eyes, graded luminous cores,
+// and a quiet mouth — crisp at this resolution without bitmap assets or extra dependencies.
+void build_pip_fx(std::vector<uint16_t>& rgb, std::vector<uint8_t>& alpha, int w, int h, int size,
+                  const PipPose& p) {
+  rgb.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+  alpha.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+  const float S = static_cast<float>(size);
+  const float xc = w * 0.5f;
+  const float gx = p.gaze_x / 11000.0f;
+  const float gy = p.gaze_y / 11000.0f;
+  const float sep = 0.158f;
+  const float eye_y = -0.035f + gy;
+  const float mouth_y = 0.185f;
+  const float haloPx = 5.0f * (S / 192.0f);
+  auto round_box = [&](float x, float y, float cx, float cy, float fw, float fh) {
+    const float hw = fw * 0.5f, hh = fh * 0.5f;
+    const float r = std::min(hw, hh);
+    const float qx = std::fabs(x - cx) - (hw - r);
+    const float qy = std::fabs(y - cy) - (hh - r);
+    const float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
+    const float sd = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+    return -sd * S;  // pixels inside
+  };
+  for (int py = 0; py < h; ++py) {
+    const float yn = static_cast<float>(py) / S - 0.26f;
+    for (int px = 0; px < w; ++px) {
+      const float xn = (static_cast<float>(px) - xc) / S;
+      float pr = 0, pg = 0, pb = 0, pa = 0;  // premultiplied overlay accumulation
+      auto over = [&](float r, float g, float b, float a) {
+        if (a <= 0.002f) return;
+        a = clamp01(a);
+        const float ia = 1.0f - a;
+        pr = r * a + pr * ia;
+        pg = g * a + pg * ia;
+        pb = b * a + pb * ia;
+        pa = a + pa * ia;
+      };
+
+      for (int k = 0; k < 2; ++k) {
+        float ew = 0.106f;
+        float eh = 0.168f * (p.eye_open / 1000.0f);
+        if (p.expr == PipExpr::Happy) ew *= 1.06f;
+        if (p.expr == PipExpr::Sleepy) eh = 0.168f * 0.19f;
+        eh = std::max(eh, 0.018f);
+        if (p.expr == PipExpr::Confused && k == 1) eh *= 0.72f;
+        const float cx = gx + (k == 0 ? -sep : sep);
+        const float cy = eye_y + (p.expr == PipExpr::Confused ? (k == 0 ? -0.010f : 0.010f) : 0.0f);
+        // Quick reject: most overlay pixels are nowhere near an eye.
+        const float reach = (haloPx * 3.2f) / S;
+        if (std::fabs(xn - cx) > ew * 0.5f + reach || std::fabs(yn - cy) > eh * 0.5f + reach) continue;
+        const float din = round_box(xn, yn, cx, cy, ew, eh);
+        // Soft cyan bloom outside the eye (quadratic falloff).
+        const float dout = std::max(-din, 0.0f);
+        const float ht = clamp01(1.0f - dout / (haloPx * 3.2f));
+        over(32.0f, 88.0f, 140.0f, ht * ht * 0.45f);
+        const float cov = clamp01(din / 1.5f + 0.5f);
+        if (cov > 0.002f) {
+          const float hh = eh * 0.5f;
+          const float u = clamp01((yn - (cy - hh)) / std::max(eh, 1e-4f));
+          // Hot near-white cyan at the top, deeper blue at the bottom.
+          over(204.0f + (94.0f - 204.0f) * u, 236.0f + (170.0f - 236.0f) * u, 255.0f + (242.0f - 255.0f) * u, cov);
+        }
+      }
+
+      if (p.smile) {
+        const float halfw = 0.050f;
+        const float depth = 0.019f;
+        const float t = xn / halfw;
+        if (std::fabs(t) <= 1.10f) {
+          const float yline = mouth_y - 0.010f + depth * (1.0f - t * t);
+          const float dpx = std::fabs(yn - yline) * S;
+          const float halfT = 1.15f * (S / 192.0f);
+          const float ends = clamp01((1.06f - std::fabs(t)) * 8.0f);
+          const float ht2 = clamp01(1.0f - std::max(dpx - halfT, 0.0f) / (3.4f * (S / 192.0f)));
+          over(30.0f, 84.0f, 132.0f, ht2 * ht2 * 0.26f * ends);
+          const float cov = clamp01((halfT - dpx) / 1.4f + 0.5f) * ends;
+          over(118.0f, 190.0f, 242.0f, cov * 0.92f);
+        }
+      } else if (p.mouth_open > 0) {
+        if (p.expr == PipExpr::Alert) {
+          const float rr = 0.026f;
+          const float dx = xn, dy = yn - mouth_y;
+          const float din = (rr - std::sqrt(dx * dx + dy * dy)) * S;
+          const float dout = std::max(-din, 0.0f);
+          const float ht = clamp01(1.0f - dout / (haloPx * 2.8f));
+          over(32.0f, 88.0f, 140.0f, ht * ht * 0.38f);
+          const float cov = clamp01(din / 1.5f + 0.5f);
+          const float u = clamp01((yn - (mouth_y - rr)) / (2.0f * rr));
+          over(196.0f + (104.0f - 196.0f) * u, 232.0f + (176.0f - 232.0f) * u, 252.0f + (242.0f - 252.0f) * u, cov);
+        } else {
+          const float mw = 0.060f;
+          const float mh = std::min(0.095f, std::max(0.018f, (p.mouth_open / 1000.0f) * 0.100f));
+          const float din = round_box(xn, yn, 0.0f, mouth_y, mw, mh);
+          const float dout = std::max(-din, 0.0f);
+          const float ht = clamp01(1.0f - dout / (haloPx * 2.8f));
+          over(32.0f, 88.0f, 140.0f, ht * ht * 0.34f);
+          const float cov = clamp01(din / 1.5f + 0.5f);
+          const float u = clamp01((yn - (mouth_y - mh * 0.5f)) / mh);
+          over(170.0f + (98.0f - 170.0f) * u, 222.0f + (172.0f - 222.0f) * u, 250.0f + (240.0f - 250.0f) * u, cov);
+        }
+      } else {
+        // A quiet mouth at rest: small, soft, and unlit enough not to read as a cartoon smile.
+        const float mw = 0.060f, mh = 0.016f;
+        const float din = round_box(xn, yn, 0.0f, mouth_y, mw, mh);
+        const float dout = std::max(-din, 0.0f);
+        const float ht = clamp01(1.0f - dout / (haloPx * 2.4f));
+        over(30.0f, 82.0f, 128.0f, ht * ht * 0.26f);
+        const float cov = clamp01(din / 1.5f + 0.5f);
+        const float u = clamp01((yn - (mouth_y - mh * 0.5f)) / mh);
+        over(124.0f + (92.0f - 124.0f) * u, 190.0f + (164.0f - 190.0f) * u, 238.0f + (226.0f - 238.0f) * u, cov * 0.88f);
+      }
+
+      const size_t idx = static_cast<size_t>(py) * w + px;
+      if (pa > 0.004f) {
+        const float inv = 1.0f / pa;
+        auto ch = [](float v) {
+          const int i = static_cast<int>(v + 0.5f);
+          return static_cast<uint8_t>(std::max(0, std::min(255, i)));
+        };
+        rgb[idx] = rgb565(ch(pr * inv), ch(pg * inv), ch(pb * inv));
+        alpha[idx] = static_cast<uint8_t>(std::min(255.0f, pa * 255.0f + 0.5f));
+      }
+    }
+  }
+}
+
 uint32_t hero_anim_key(const UiModel& m) {
+  if (pip_active(m)) return pip_pose(m).key();
   Hash h;
   h.val(mascot_frame(m));
   const mascot::Expression e = expression(m);
@@ -382,6 +750,11 @@ Ui::Ui(Display& display)
   // clamp to the same 1..4 range every layout below assumes.
   s = std::min(4, s * std::max<uint8_t>(1, panel_.font_scale));
   layout_.scale = s;
+  // Rounded rectangular glass (the 2.06 watch): keep the header icon and content rows clear
+  // of the corner arcs. The top bar already uses the full corner_inset; the header sits
+  // higher in the arc curve than the content, so it gets the larger half-inset.
+  layout_.content_pad = std::max(4 * s, static_cast<int>(panel_.corner_inset) / 4);
+  layout_.header_pad = std::max(4 * s, static_cast<int>(panel_.corner_inset) / 2);
   const int bar_h = Canvas::line_height(s) + 2 * s;
   // A round panel's top band holds the link dot and one line of the settings
   // label: 2r + 14s, and never under 36 px so the hold target stays finger-sized.
@@ -392,7 +765,7 @@ Ui::Ui(Display& display)
   layout_.header_h = Canvas::line_height(s + 1) + 4 * s;
   layout_.main_y = layout_.top_h;
   layout_.main_h = h - layout_.top_h - layout_.bottom_h;
-  int margin = 4 * s;
+  int margin = layout_.content_pad;
   int content_h = h - layout_.top_h - layout_.header_h - layout_.bottom_h;
   layout_.body_cols = cols_for(w - 2 * margin, s);
   layout_.body_rows = std::max(1, (content_h - margin) / Canvas::line_height(s));
@@ -555,6 +928,12 @@ void Ui::render(const UiModel& m) {
 }
 
 void Ui::draw_frame(const UiModel& m) {
+  display_.begin_draw();
+  struct DrawBoost {
+    Display& d;
+    ~DrawBoost() { d.end_draw(); }
+  } draw_boost{display_};
+  if (m.screen != Screen::Settings) settings_cache_ = false;
   // A display that holds only a band of rows cannot resend rows it missed, so it
   // asks for the whole screen again rather than leave a stale band on the panel.
   if (display_.take_redraw_request()) valid_ = false;
@@ -660,7 +1039,7 @@ void Ui::draw_frame(const UiModel& m) {
       hash_[i] = hashes[i];
     }
     uint32_t stat = Hash().val(m.screen).add(m.headline).add(m.detail).add(m.yes).add(m.no).val(m.caption_lines)
-                        .val(m.name_target).add(m.face ? m.face->hash : std::string()).get();
+                        .val(m.name_target).add(m.face ? m.face->hash : std::string()).val(m.companion_face).get();
     uint32_t anim = hero_anim_key(m);
     int y0 = y_header, y1 = y_bottom;
     bool redraw = !valid_ || !hero_valid_ || stat != hero_static_;
@@ -685,6 +1064,18 @@ void Ui::draw_frame(const UiModel& m) {
     int y0, y1;
     void (Ui::*draw)(Canvas&, const UiModel&);
   };
+  // Settings rows have their own cache: changing a slider or toggle (value/level only)
+  // redraws that row alone instead of the whole ~370 px content band.
+  const bool settings_screen = m.screen == Screen::Settings;
+  uint32_t settings_stable = 0;
+  if (settings_screen) {
+    Hash sh;
+    sh.val(m.settings_sel).val(m.settings_scroll).val(m.settings.size())
+        .add(m.detail).add(m.body).val(m.body_scale).add(m.code).val(m.scroll).val(m.color_test)
+        .val(m.qr ? m.qr->size : 0);
+    for (const SettingRow& row : m.settings) sh.add(row.label).val(row.icon).val(row.kind);
+    settings_stable = sh.get();
+  }
   // The Profiles grid owns the header's rows too: it draws them with the content.
   const bool grid = m.screen == Screen::Profiles;
   if (grid) hashes[1] = Hash().val(hashes[1]).val(hashes[2]).get();
@@ -695,6 +1086,20 @@ void Ui::draw_frame(const UiModel& m) {
       {y_bottom, h, &Ui::draw_bottom},
   };
   for (int i = 0; i < 4; ++i) {
+    if (i == 2 && settings_screen && valid_ && settings_cache_ &&
+        settings_stable == settings_stable_ && m.settings.size() == settings_last_values_.size()) {
+      const int scroll = std::max(0, std::min(m.settings_scroll, settings_max_scroll(m)));
+      for (size_t k = 0; k < m.settings.size(); ++k) {
+        const SettingRow& row = m.settings[k];
+        if (row.value == settings_last_values_[k] && row.level == settings_last_levels_[k]) continue;
+        const int top = y_content + settings_row_top(m, static_cast<int>(k)) - scroll;
+        const int rh = settings_row_h(m, static_cast<int>(k));
+        const int a = std::max(y_content, top), b = std::min(y_bottom, top + rh);
+        if (a < b) draw_bands(a, b, &Ui::draw_content, m);
+      }
+      hash_[2] = hashes[2];
+      continue;
+    }
     if (grid && i == 2) {
       hash_[i] = 0;
       continue;
@@ -708,6 +1113,16 @@ void Ui::draw_frame(const UiModel& m) {
     if (valid_ && hash_[i] == hashes[i]) continue;
     draw_bands(bands[i].y0, bands[i].y1, bands[i].draw, m);
     hash_[i] = hashes[i];
+  }
+  if (settings_screen) {
+    settings_cache_ = true;
+    settings_stable_ = settings_stable;
+    settings_last_values_.resize(m.settings.size());
+    settings_last_levels_.resize(m.settings.size());
+    for (size_t k = 0; k < m.settings.size(); ++k) {
+      settings_last_values_[k] = m.settings[k].value;
+      settings_last_levels_[k] = m.settings[k].level;
+    }
   }
   valid_ = true;
   if (ring_moved) update_ring(moved);
@@ -938,18 +1353,18 @@ void Ui::draw_header(Canvas& c, const UiModel& m) {
   const int hh = layout_.header_h;
   c.fill_rect(0, y0, info_.width, hh, bg_);
   int r = hh / 2 - 2 * s;
-  int cx = 4 * s + r;
+  int cx = layout_.header_pad + r;
   int cy = y0 + hh / 2;
   draw_indicator(c, m, cx, cy, r);
   int tx = cx + r + 4 * s;
   int hs = s + 1;
   c.text(tx, cy - (font::kTextRows * hs) / 2, fit(m.headline, header_cols()), hs, kText);
-  c.fill_rect(4 * s, y0 + hh - 1, info_.width - 8 * s, 1, kFaint);
+  c.fill_rect(layout_.header_pad, y0 + hh - 1, info_.width - 2 * layout_.header_pad, 1, kFaint);
 }
 
 int Ui::header_cols() const {
   const int s = layout_.scale, r = layout_.header_h / 2 - 2 * s;
-  return cols_for(info_.width - (4 * s + r + r + 4 * s) - 2 * s, s + 1);  // as draw_header lays it out
+  return cols_for(info_.width - (layout_.header_pad + r + r + layout_.header_pad) - 2 * s, s + 1);  // as draw_header lays it out
 }
 
 int Ui::detail_rows(const UiModel& m) const {
@@ -969,7 +1384,7 @@ int Ui::body_rows(const UiModel& m) const {
 
 int Ui::body_cols(const UiModel& m) const {
   if (!m.body_scale) return layout_.body_cols;
-  return cols_for(info_.width - 8 * layout_.scale, layout_.scale + m.body_scale);
+  return cols_for(info_.width - 2 * layout_.content_pad, layout_.scale + m.body_scale);
 }
 
 void Ui::draw_content(Canvas& c, const UiModel& m) {
@@ -977,7 +1392,7 @@ void Ui::draw_content(Canvas& c, const UiModel& m) {
   const int w = info_.width;
   const int y0 = layout_.top_h + layout_.header_h;
   const int y1 = info_.height - layout_.bottom_h;
-  const int margin = 4 * s;
+  const int margin = layout_.content_pad;
   const int lh = Canvas::line_height(s);
   c.fill_rect(0, y0, w, y1 - y0, bg_);
   int y = y0 + margin;
@@ -1048,12 +1463,13 @@ void Ui::draw_content(Canvas& c, const UiModel& m) {
     c.text(margin, y + i * blh, lines[static_cast<size_t>(first + i)], bs, col);
   }
   if (total > rows) {
-    // Scroll indicator along the right edge.
+    // Scroll indicator along the right edge, inside the content inset.
     int track_y = y, track_h = rows * blh;
     int thumb_h = std::max(2 * s, track_h * rows / total);
     int thumb_y = track_y + (track_h - thumb_h) * first / std::max(1, max_first);
-    c.fill_rect(w - 2 * s, track_y, s, track_h, kFaint);
-    c.fill_rect(w - 2 * s, thumb_y, s, thumb_h, kDim);
+    const int bar_x = w - std::max(2 * s, layout_.content_pad - 2 * s);
+    c.fill_rect(bar_x, track_y, s, track_h, kFaint);
+    c.fill_rect(bar_x, thumb_y, s, thumb_h, kDim);
   }
 }
 
@@ -1068,7 +1484,7 @@ int Ui::dash_rows() const {
 void Ui::draw_dashboard(Canvas& c, const UiModel& m, int y0, int y1) {
   const int s = layout_.scale;
   const int w = info_.width;
-  const int margin = 4 * s;
+  const int margin = layout_.content_pad;
   const int row_h = Canvas::line_height(s) + 2 * s;
   const int glyph_h = font::kTextRows * s;
   const int rows = dash_rows();
@@ -1100,8 +1516,9 @@ void Ui::draw_dashboard(Canvas& c, const UiModel& m, int y0, int y1) {
     const int track_y = y0 + margin, track_h = std::min(rows * row_h, y1 - track_y);
     const int thumb_h = std::max(2 * s, track_h * rows / total);
     const int thumb_y = track_y + (track_h - thumb_h) * first / std::max(1, max_first);
-    c.fill_rect(w - 2 * s, track_y, s, track_h, kFaint);
-    c.fill_rect(w - 2 * s, thumb_y, s, thumb_h, kDim);
+    const int bar_x = w - std::max(2 * s, layout_.content_pad - 2 * s);
+    c.fill_rect(bar_x, track_y, s, track_h, kFaint);
+    c.fill_rect(bar_x, thumb_y, s, thumb_h, kDim);
   }
 }
 
@@ -1154,7 +1571,7 @@ int Ui::card_qr_version() const {
 // body's lines and the list's rows, scrolled together from line `scroll`. Over a code the
 // progress is a thin bar in the top margin, so the code is as large with it as without.
 void Ui::draw_card(Canvas& c, const UiModel& m, int y0, int y1) {
-  const int s = layout_.scale, w = info_.width, margin = 4 * s, lh = Canvas::line_height(s);
+  const int s = layout_.scale, w = info_.width, margin = layout_.content_pad, lh = Canvas::line_height(s);
   const int glyph_h = font::kTextRows * s;
   const bool code = m.card_qr && m.card_qr->ok() && card_qr_scale(m.card_qr->size) > 0;
   int y = y0 + margin;
@@ -1285,7 +1702,7 @@ int Ui::choice_row_hit(const UiModel& m, int x, int y) const {
 // The answers to a choice: one row each, the selected one on a bar, under the question's
 // lines when it is too long for the header.
 void Ui::draw_choice(Canvas& c, const UiModel& m, int y0, int y1) {
-  const int s = layout_.scale, w = info_.width, margin = 4 * s;
+  const int s = layout_.scale, w = info_.width, margin = layout_.content_pad;
   const int glyph_h = font::kTextRows * s, row_h = choice_row_h(m);
   const int total = static_cast<int>(m.items.size()), rows = choice_rows(m);
   int qy = y0 + s;
@@ -1417,7 +1834,13 @@ Ui::ProfileGrid Ui::profile_grid(const UiModel& m) const {
   if (m.screen != Screen::Profiles || n == 0) return g;
   const int s = layout_.scale, y0 = layout_.top_h, y1 = info_.height - layout_.bottom_h;
   const int dots_h = 6 * s;
-  const int band_w = info_.width - 4 * s, band_h = y1 - y0 - dots_h - s;
+  // Keep the grid clear of the rounded glass corners; on the smaller 1.8 board the
+  // corner inset is already handled and this leaves its grid exactly as it was.
+  const int corner_clear = panel_.corner_inset > 24 ? static_cast<int>(panel_.corner_inset) / 4 : 0;
+  const int side = std::max(2 * s, corner_clear);
+  const int top_pad = std::max(s, corner_clear + s);
+  const int band_w = info_.width - 2 * side;
+  const int band_h = y1 - dots_h - (y0 + top_pad);
   const bool wide = band_w >= band_h;
   const bool landscape = 2 * band_w >= 3 * band_h;  // clearly wider than tall: 6 is three across
   const int min_icon = std::max(24, 12 * s);
@@ -1439,7 +1862,7 @@ Ui::ProfileGrid Ui::profile_grid(const UiModel& m) const {
       g.cols = cols, g.rows = rows, g.cw = cw, g.ch = ch, g.label_scale = ls;
       g.icon = std::max(8, icon);
       g.x0 = (info_.width - cols * cw) / 2;
-      g.y0 = y0 + s;
+      g.y0 = y0 + top_pad;
       g.dots_y = y1 - dots_h / 2;
       const int per = cols * rows;
       g.pages = (n + per - 1) / per;
@@ -1572,16 +1995,29 @@ std::vector<std::string> Ui::settings_desc(const UiModel& m) const {
   if (m.settings_sel < 0 || m.settings_sel >= static_cast<int>(m.settings.size())) return {};
   const SettingRow& row = m.settings[static_cast<size_t>(m.settings_sel)];
   const int s = layout_.scale;
+  std::string key = std::to_string(s);
+  key.push_back('\x1f');
+  key += row.label;
+  key.push_back('\x1f');
+  key += row.value;
+  key.push_back('\x1f');
+  key += std::to_string(static_cast<int>(row.kind));
+  key.push_back('\x1f');
+  key += m.body;
+  if (key == settings_desc_key_) return settings_desc_cache_;
   std::string_view body = m.body;
   // The value already shows at the right: drop the body's first line when it repeats it.
   const size_t nl = body.find('\n');
   // A slider's first line is its percentage, which may be a slide's preview. A value shortened
   // to fit its row keeps its full line here (the row's width as drawn with a scroll bar).
-  const int row_cols = cols_for(info_.width - 15 * s - 7 * s, s);
+  const int row_cols = cols_for(info_.width - layout_.content_pad - 3 * s - (layout_.content_pad + 11 * s), s);
   const bool whole = static_cast<int>(font::length(row.value)) <= settings_value_cols(row, row_cols);
   if (row.kind == SettingRow::Kind::Slider || (!row.value.empty() && whole && body.substr(0, nl) == row.value))
     body = nl == std::string_view::npos ? "" : body.substr(nl + 1);
-  return wrap_text(std::string(body), cols_for(info_.width - 22 * s, s));  // the text column, beside a scroll bar
+  std::vector<std::string> out = wrap_text(std::string(body), cols_for(info_.width - layout_.content_pad - 3 * s - (layout_.content_pad + 11 * s), s));  // the text column, beside a scroll bar
+  settings_desc_key_ = std::move(key);
+  settings_desc_cache_ = out;
+  return out;
 }
 
 int Ui::settings_view_h() const { return info_.height - layout_.bottom_h - layout_.top_h - layout_.header_h; }
@@ -1674,18 +2110,27 @@ void Ui::draw_settings(Canvas& c, const UiModel& m, int y0, int y1) {
   const int max_scroll = settings_max_scroll(m);
   const int scroll = std::max(0, std::min(m.settings_scroll, max_scroll));
   const int bar_w = max_scroll > 0 ? 3 * s : 0;  // room for the scroll indicator
-  const int icon_x = 4 * s, text_x = icon_x + 11 * s, right = w - 4 * s - bar_w;
+  const int icon_x = layout_.content_pad, text_x = icon_x + 11 * s, right = w - layout_.content_pad - bar_w;
+  // On a banded framebuffer the content band is drawn once per window. Only touch rows
+  // that cross this window, or each window would lay out and rasterize the whole list.
+  const int view_top = std::max(y0, c.clip_y0()), view_bot = std::min(y1, c.clip_y1());
   // Rows scrolled part way out of the band must not touch the bars around it.
   const int clip0 = c.clip_y0(), clip1 = c.clip_y1();
   c.set_clip_rows(std::max(clip0, y0), std::min(clip1, y1));
   // Only the rows that cross the band; the rest cost nothing.
-  for (int i = 0; i < static_cast<int>(m.settings.size()); ++i) {
-    const int top = y0 + settings_row_top(m, i) - scroll, h = settings_row_h(m, i);
-    if (top >= y1) break;
-    if (top + h <= y0) continue;
+  const int n_rows = static_cast<int>(m.settings.size());
+  const int sel_i = m.settings_sel;
+  const int sel_h = (sel_i >= 0 && sel_i < n_rows) ? settings_row_h(m, sel_i) : base;
+  int rel_top = 2 * s;
+  for (int i = 0; i < n_rows; ++i) {
+    const int h = i == sel_i ? sel_h : base;
+    const int top = y0 + rel_top - scroll;
+    rel_top += h + s;
+    if (top >= view_bot) break;
+    if (top + h <= view_top) continue;
     const SettingRow& row = m.settings[static_cast<size_t>(i)];
     const bool sel = i == m.settings_sel;
-    if (sel) c.fill_round_rect(2 * s, top, w - 4 * s - bar_w, h, 3 * s, kBar);
+    if (sel) c.fill_round_rect(layout_.content_pad - 2 * s, top, w - 2 * layout_.content_pad + 4 * s - bar_w, h, 3 * s, kBar);
     const int cy = top + base / 2;
     draw_icon(c, icon_x, cy - 4 * s, row.icon, s, sel ? kAccent : kDim);
     const int ty = cy - glyph_h / 2;
@@ -1727,7 +2172,7 @@ void Ui::draw_settings(Canvas& c, const UiModel& m, int y0, int y1) {
         dy += lh + s;
       }
       for (const std::string& line : settings_desc(m)) {
-        c.text(text_x, dy, line, s, kDim);
+        if (dy + lh > view_top && dy < view_bot) c.text(text_x, dy, line, s, kDim);
         dy += lh;
       }
     }
@@ -1736,8 +2181,9 @@ void Ui::draw_settings(Canvas& c, const UiModel& m, int y0, int y1) {
     const int view = y1 - y0, total = view + max_scroll;
     const int thumb_h = std::max(4 * s, view * view / total);
     const int thumb_y = y0 + (view - thumb_h) * scroll / max_scroll;
-    c.fill_rect(w - 2 * s, y0, s, view, kFaint);
-    c.fill_rect(w - 2 * s, thumb_y, s, thumb_h, kDim);
+    const int bar_x = w - std::max(2 * s, layout_.content_pad - 2 * s);
+    c.fill_rect(bar_x, y0, s, view, kFaint);
+    c.fill_rect(bar_x, thumb_y, s, thumb_h, kDim);
   }
   c.set_clip_rows(clip0, clip1);
 }
@@ -1751,7 +2197,7 @@ bool Ui::draw_qr(Canvas& c, const UiModel& m, int y0, int y1) {
   const int w = info_.width;
   const int s = layout_.scale;
   const int lh = Canvas::line_height(s);
-  const int margin = 4 * s;
+  const int margin = layout_.content_pad;
   const int pad = 4;                     // quiet zone, in modules
   const int cells = n + 2 * pad;         // the code plus its quiet zone
   const int avail_h = y1 - y0 - 2 * margin;
@@ -1878,6 +2324,15 @@ void Ui::draw_mark(Canvas& c, const UiModel& m, const Rect& r) {
 void Ui::hero_anim_rows(const UiModel& m, mascot::Expression was, mascot::Frame was_frame, int& y0,
                         int& y1) const {
   const HeroGeom g = hero_geom(m);
+  if (pip_active(m)) {
+    // The cached orb sprite is blitted one pixel up or down for breathing, so the band includes
+    // the whole face box with that margin.
+    const int top = g.y - 2;
+    const int bottom = g.y + g.size + 2;
+    y0 = std::max(top, layout_.top_h);
+    y1 = std::min(bottom, static_cast<int>(info_.height) - layout_.bottom_h);
+    return;
+  }
   const int size = g.size, my = g.y;
   const mascot::Anchors& a = mascot::anchors(m.face);
   const mascot::Expression now = expression(m);
@@ -1951,6 +2406,9 @@ void Ui::draw_hero(Canvas& c, const UiModel& m) {
 
   const HeroGeom g = hero_geom(m);
   const int size = g.size, mx = g.x, my = g.y;
+  if (pip_active(m)) {
+    draw_pip(c, m, g);
+  } else {
   const mascot::Anchors& a = mascot::anchors(m.face);
   const mascot::Bitmap b = mascot::pick(size, mascot_frame(m), m.face);
   draw_face(c, mx, my, b, m.face, kText);
@@ -1994,6 +2452,7 @@ void Ui::draw_hero(Canvas& c, const UiModel& m) {
     default: break;
   }
   if (expression(m) != mascot::Expression::Neutral) draw_mark(c, m, mark_rect(g, a));
+  }
 
   if (const Rect r = name_rect(m); r.w) {
     c.fill_round_rect(r.x, r.y, r.w, r.h, 3 * s, kBar);
@@ -2011,7 +2470,7 @@ void Ui::draw_hero(Canvas& c, const UiModel& m) {
 
   // Answer buttons (Prompt screen): TALK on the left, CANCEL on the right.
   if (!m.yes.empty() || !m.no.empty()) {
-    const int bh = lh + 4 * s, gap = 4 * s, margin = 4 * s;
+    const int bh = lh + 4 * s, gap = 4 * s, margin = layout_.content_pad;
     const int bw = (w - 2 * margin - gap) / 2;
     auto button = [&](int x, const std::string& label, uint16_t fill) {
       c.fill_round_rect(x, g.buttons_y, bw, bh, 3 * s, fill);
@@ -2023,11 +2482,38 @@ void Ui::draw_hero(Canvas& c, const UiModel& m) {
   }
 }
 
+void Ui::draw_pip(Canvas& c, const UiModel& m, const HeroGeom& g) const {
+  // Two cached layers keep this cheap at any animation rate: a shaded bubble sprite per face size
+  // (rendered once, mostly near-black) and a small antialiased eye/mouth overlay per pose. Only
+  // the orb band is repainted, and nothing is drawn while the display is asleep.
+  const PipPose p = pip_pose(m);
+  const int size = g.size;
+  const int cx = g.x + size / 2, cy = g.y + size / 2;
+  if (pip_body_size_ != size) {
+    build_pip_body(pip_body_, size);
+    pip_body_size_ = size;
+    pip_fx_key_ = 0;
+  }
+  c.blit(g.x, g.y + p.breath, size, size, pip_body_.data());
+
+  const int fw = size * 72 / 100, fh = size * 57 / 100;
+  const uint32_t key = Hash().val(p.key()).val(size).val(fw).val(fh).get();
+  if (pip_fx_key_ != key || pip_fx_w_ != fw || pip_fx_h_ != fh) {
+    build_pip_fx(pip_fx_rgb_, pip_fx_a_, fw, fh, size, p);
+    pip_fx_key_ = key;
+    pip_fx_w_ = fw;
+    pip_fx_h_ = fh;
+  }
+  const int fx = cx - fw / 2;
+  const int fy = cy - size * 26 / 100 + p.breath;
+  c.blend(fx, fy, fw, fh, pip_fx_rgb_.data(), pip_fx_a_.data());
+}
+
 void Ui::draw_bottom(Canvas& c, const UiModel& m) {
   const int s = layout_.scale;
   const int y0 = info_.height - layout_.bottom_h;
   c.fill_rect(0, y0, info_.width, layout_.bottom_h, panel_.round ? bg_ : kBar);
-  std::string hint = fit(m.hint, cols_for(info_.width - 4 * s, s));
+  std::string hint = fit(m.hint, cols_for(info_.width - 2 * layout_.content_pad, s));
   c.text((info_.width - Canvas::text_width(hint, s)) / 2, y0 + s, hint, s, kDim);
 }
 
@@ -2434,6 +2920,7 @@ void Ui::draw_widget(const UiModel& m) {
   h.val(w.kind).add(w.label).add(w.value).add(w.unit).add(w.text).val(w.percent).val(w.tone)
       .val(m.widget_index).val(m.widget_count).val(m.widget_rest).val(m.widget_rest ? shift_step(m) : 0);
   for (const std::string& item : w.items) h.add(item);
+  for (uint8_t bar : w.bars) h.val(bar);
   const uint32_t key = h.get();
   if (valid_ && full_face_ == FullFace::Widget && key == face_hash_) return;
   full_face_ = FullFace::Widget;
@@ -2445,8 +2932,8 @@ void Ui::draw_widget(const UiModel& m) {
   const BurnInShift shift = m.widget_rest ? burn_in_shift(shift_step(m)) : BurnInShift{0, 0};
   // The box: a square inside the glass, or the panel less a margin, either with room for the
   // shift's 4 px each way.
-  const int box_w = panel_.round ? std::min(W, H) * 66 / 100 : W - 2 * std::max(6, 4 * s);
-  const int box_h = panel_.round ? box_w : H - 2 * std::max(6, 2 * s);
+  const int box_w = panel_.round ? std::min(W, H) * 66 / 100 : W - 2 * std::max(6, layout_.content_pad);
+  const int box_h = panel_.round ? box_w : H - 2 * std::max(6, layout_.content_pad);
   const int x0 = (W - box_w) / 2 + shift.dx, y0 = (H - box_h) / 2 + shift.dy;
   const int cx = x0 + box_w / 2;
   const uint16_t ink = w.tone == DashRow::Tone::Dim ? kText : tone_color(w.tone);
@@ -2572,6 +3059,45 @@ void Ui::draw_widget(const UiModel& m) {
         for (const std::string& line : text) {
           centred(y, line, ts, kDim);
           y += xlh;
+        }
+        break;
+      }
+      case Widget::Kind::Chart: {
+        // The value as large as fits, the text under it, then a bar chart filling the rest of
+        // the room. Bars are heights 0..100, drawn in the state colour (accent when unset).
+        int k = s + 1;
+        for (int kk = 2 * s + 2; kk > s + 1; --kk) {
+          if (Canvas::text_width(w.value, kk) > box_w) continue;
+          k = kk;
+          break;
+        }
+        const int ts = !w.text.empty() && Canvas::text_width(w.text, s + 1) <= box_w ? s + 1 : s;
+        const int tlh = Canvas::line_height(k);
+        const int xlh = w.text.empty() ? 0 : Canvas::line_height(ts);
+        const int gap = 3 * s;
+        const int bars_h = std::max(6 * s, room - tlh - xlh - gap - 2 * s);
+        int y = top;
+        centred(y, fit(w.value, cols(k)), k, ink);
+        y += tlh;
+        if (!w.text.empty()) {
+          y += 2 * s;
+          centred(y, fit(w.text, cols(ts)), ts, kDim);
+          y += xlh;
+        }
+        const int chart_top = y + gap;
+        const int chart_bottom = std::min(bottom, chart_top + bars_h);
+        const int chart_h = chart_bottom - chart_top;
+        if (chart_h <= 0) break;
+        const int n = static_cast<int>(w.bars.size());
+        const int bgap = std::max(1, s);
+        const int bw = std::max(1, (box_w - bgap * (n - 1)) / n);
+        const int used = n * bw + bgap * (n - 1);
+        const int bx = x0 + (box_w - used) / 2;
+        const uint16_t bar_col = w.tone == DashRow::Tone::Dim ? kAccent : ink;
+        panel.fill_rect(bx, chart_bottom - 1, used, 1, kFaint);
+        for (int i = 0; i < n; ++i) {
+          const int bh = std::max(1, static_cast<int>(w.bars[static_cast<size_t>(i)]) * chart_h / 100);
+          panel.fill_rect(bx + i * (bw + bgap), chart_bottom - bh, bw, bh, bar_col);
         }
         break;
       }

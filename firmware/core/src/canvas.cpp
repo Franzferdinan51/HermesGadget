@@ -1,6 +1,8 @@
 #include "hg/canvas.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 
 #include "hg/font.hpp"
 #include "hg/font_cjk.hpp"
@@ -25,8 +27,25 @@ void Canvas::fill_rect(int x, int y, int w, int h, uint16_t color) {
   y1 = std::min(y1, base_y_ + rows_);
   if (x0 >= x1 || y0 >= y1) return;
   uint16_t c = encode(color);
+  const int count = x1 - x0;
+  // Background clears dominate banded repaints; memset for black and 32-bit stores for the rest
+  // are about twice as fast as a 16-bit std::fill on the S3.
   for (int yy = y0; yy < y1; ++yy) {
-    std::fill(px_ + (yy - base_y_) * stride_ + x0, px_ + (yy - base_y_) * stride_ + x1, c);
+    uint16_t* dst = px_ + (yy - base_y_) * stride_ + x0;
+    if (c == 0) {
+      std::memset(dst, 0, static_cast<size_t>(count) * sizeof(uint16_t));
+      continue;
+    }
+    int n = count;
+    if ((reinterpret_cast<uintptr_t>(dst) & 3) != 0) {
+      *dst++ = c;
+      --n;
+    }
+    uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
+    const int pairs = n / 2;
+    const uint32_t pair = static_cast<uint32_t>(c) | (static_cast<uint32_t>(c) << 16);
+    for (int i = 0; i < pairs; ++i) d32[i] = pair;
+    if (n & 1) dst[pairs * 2] = c;
   }
 }
 
@@ -104,6 +123,14 @@ void Canvas::bitmap1(int x, int y, int w, int h, const uint8_t* bits, uint16_t c
 
 int Canvas::text(int x, int y, std::string_view s, int scale, uint16_t color) {
   if (scale < 1) scale = 1;
+  // A line entirely above or below the clip (common when a banded screen redraws a window)
+  // costs one width calculation instead of walking every glyph.
+  const int clip_top = std::max(clip_y0_, std::max(0, base_y_));
+  const int clip_bot = std::min(clip_y1_, std::min(h_, base_y_ + rows_));
+  if (y + font::kTextRows * scale <= clip_top || y >= clip_bot) {
+    return x + static_cast<int>(font::length(s)) * font::kCellWidth * scale;
+  }
+  const uint16_t c = encode(color);
   for (size_t i = 0; i < s.size();) {
     const char32_t cp = font::next(s, i);
     if (font::columns(cp) == 2) {
@@ -122,10 +149,26 @@ int Canvas::text(int x, int y, std::string_view s, int scale, uint16_t color) {
     }
     const char* g = font::glyph(cp);
     const int y0 = y + font::kAsciiYOffset * scale;
+    // Blit each run of lit pixels in a glyph row straight into the framebuffer.
+    // Calling fill_rect per glyph pixel made scrolling text screens render-bound:
+    // every 2x2 pixel paid the full clipping and bounds-check path.
     for (int row = 0; row < font::kGlyphHeight; ++row) {
-      for (int col = 0; col < font::kGlyphWidth; ++col) {
-        if (g[row * font::kGlyphWidth + col] == '#') {
-          fill_rect(x + col * scale, y0 + row * scale, scale, scale, color);
+      const char* bits = g + row * font::kGlyphWidth;
+      for (int col = 0; col < font::kGlyphWidth;) {
+        while (col < font::kGlyphWidth && bits[col] != '#') ++col;
+        if (col >= font::kGlyphWidth) break;
+        const int start = col;
+        while (col < font::kGlyphWidth && bits[col] == '#') ++col;
+        const int rx0 = x + start * scale;
+        const int rx1 = std::min(w_, rx0 + (col - start) * scale);
+        if (rx1 <= 0 || rx0 >= w_) continue;
+        const int ink_y = y0 + row * scale;
+        const int top = std::max(std::max(ink_y, clip_y0_), std::max(0, base_y_));
+        const int bottom = std::min(std::min(ink_y + scale, clip_y1_), std::min(h_, base_y_ + rows_));
+        const int dx0 = std::max(0, rx0);
+        if (dx0 >= rx1) continue;
+        for (int yy = top; yy < bottom; ++yy) {
+          std::fill(px_ + (yy - base_y_) * stride_ + dx0, px_ + (yy - base_y_) * stride_ + rx1, c);
         }
       }
     }
@@ -150,6 +193,36 @@ void Canvas::blit(int x, int y, int w, int h, const uint16_t* src) {
       int xx = x + col;
       if (xx < 0 || xx >= w_) continue;
       px_[(yy - base_y_) * stride_ + xx] = encode(src[row * w + col]);
+    }
+  }
+}
+
+void Canvas::blend(int x, int y, int w, int h, const uint16_t* src, const uint8_t* alpha) {
+  int y0 = std::max(clip_y0_, y), y1 = std::min(std::min(clip_y1_, h_), y + h);
+  y0 = std::max(y0, base_y_);
+  y1 = std::min(y1, base_y_ + rows_);
+  int x0 = std::max(0, x), x1 = std::min(w_, x + w);
+  if (x0 >= x1 || y0 >= y1) return;
+  for (int yy = y0; yy < y1; ++yy) {
+    const int sr = (yy - y) * w;
+    for (int xx = x0; xx < x1; ++xx) {
+      const int si = sr + (xx - x);
+      const uint8_t a = alpha[si];
+      if (a == 0) continue;
+      uint16_t* dst = px_ + (yy - base_y_) * stride_ + xx;
+      const uint16_t s = src[si];
+      if (a >= 250) {
+        *dst = encode(s);
+        continue;
+      }
+      uint16_t d = swap_ ? static_cast<uint16_t>((*dst >> 8) | (*dst << 8)) : *dst;
+      const int sr5 = (s >> 11) & 31, sg6 = (s >> 5) & 63, sb5 = s & 31;
+      const int dr5 = (d >> 11) & 31, dg6 = (d >> 5) & 63, db5 = d & 31;
+      const int ia = 255 - a;
+      const int r = (sr5 * a + dr5 * ia + 127) / 255;
+      const int g = (sg6 * a + dg6 * ia + 127) / 255;
+      const int b = (sb5 * a + db5 * ia + 127) / 255;
+      *dst = encode(static_cast<uint16_t>((r << 11) | (g << 5) | b));
     }
   }
 }

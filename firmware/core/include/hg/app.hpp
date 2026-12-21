@@ -307,7 +307,10 @@ class App {
   // Wi-Fi and the Hermes connection stay up.
   void on_power_key();
   // Dozing (System::set_dozing): the port's loop may wait this long for events.
-  static constexpr uint32_t kDozeWaitMs = 100;
+  // A short wait wakes the main loop 10x/s by itself, on top of Wi-Fi's own wake-ups;
+  // 500 ms cuts those idle wake-ups to 2x/s while touch, Wi-Fi and WebSocket events
+  // still wake the chip immediately through their interrupts.
+  static constexpr uint32_t kDozeWaitMs = 500;
   // The longest recording; the recording buffer holds this much (RecordingBuffer::bytes_for).
   static constexpr uint32_t kMaxUtteranceMs = 60000;
   // A recording that ended with the connection lost waits this long for it to come back
@@ -320,8 +323,11 @@ class App {
   void close_wifi_setup();
   bool wifi_setup_open() const { return !wifi_setup_text_.empty(); }
   // A turn is under way: listening, waiting for a reply, or responding, which lasts until the
-  // reply has finished playing. The port keeps Wi-Fi at full power until it ends.
+  // reply has finished playing.
   bool in_turn() const { return mode_ != Mode::Idle; }
+  // True while a turn needs Wi-Fi at full power: sending the recording or hearing
+  // the reply. Waiting for Hermes after the recording is sent can use modem sleep.
+  bool wifi_turn_active() const { return in_turn() && (mode_ != Mode::Thinking || recording_unsent()); }
   // Reporting a TALK press starts something no release can take back: the open
   // tap-mode recording is sent, or the question on screen is answered (a choice,
   // TALK picks). A board whose only OK key doubles as CANCEL asks this before it
@@ -690,7 +696,7 @@ class App {
   enum class Menu : uint8_t { Closed, Volume, Brightness, TalkMode, TouchTalk, Profile, ProfileGrid, Microphone, Speaker, Display, Inputs,
                               Camera, Info, Power, BatteryAlert, BatteryAlertSound, ChargingNotice, ChargingSound, ChargedNotice, ChargedSound,
                               WifiDeepSleep, IdleTimer, TouchWake, FaceDownSleep, Clock, PowerOff, WifiSetup, Phone, Language, DoubleHome,
-                              WakeTalk, Animation, SdLog, Back };
+                              WakeTalk, Animation, CompanionFace, SdLog, Back };
   enum class HardwareCheck : uint8_t { None, Microphone, Speaker, Display, Inputs };
   Menu menu_ = Menu::Closed;
   // The settings list's scroll in pixels, and where it eases to. It follows the
@@ -812,6 +818,7 @@ class App {
   bool double_home_ = true;           // the `double_home` setting
   bool wifi_deep_sleep_ = true;       // the `wifi_deep_sleep` setting
   bool animation_ = true;              // the `animation` setting
+  bool companion_face_ = false;        // the `companion_face` setting: Pip blob on the talk screens
   bool sd_log_ = false;                // the `sd_log` setting
   bool wake_talk_ = false;            // the `wake_talk` setting
   bool touch_talk_ = true;            // the `touch_talk` setting

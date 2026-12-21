@@ -32,7 +32,14 @@ std::optional<PowerStatus> Axp2101::read() {
       using Charge = BatteryPercent::Charge;
       const bool done = *out.external_power && (status[1] & 0x07) == 0x04;
       const Charge charge = done ? Charge::Done : *out.charging ? Charge::Charging : Charge::Discharging;
-      out.battery_percent = percent_->update(*out.battery_mv, charge, gauge);
+      // A call's current sags the cell voltage by tens of millivolts; on the
+      // discharge curve that reads as several percent that were never spent.
+      // Keep the last resting reading instead of feeding the sag into the window.
+      if (high_load_ && charge == Charge::Discharging && percent_->shown()) {
+        out.battery_percent = *percent_->shown();
+      } else {
+        out.battery_percent = percent_->update(*out.battery_mv, charge, gauge);
+      }
     } else if (enable & 0x08) {
       if (gauge)
         out.battery_percent = gauge;
@@ -54,6 +61,16 @@ bool Axp2101::enable_aldo1_3v3() {
   // ALDO1: 500 mV + 100 mV per step. Preserve the other rail controls.
   return write_(0x92, static_cast<uint8_t>((voltage & 0xe0) | 28)) &&
          write_(0x90, static_cast<uint8_t>(enabled | 0x01));
+}
+
+bool Axp2101::configure_small_cell_charge() {
+  uint8_t precharge, charge, termination;
+  if (!read_(0x61, &precharge, 1) || !read_(0x62, &charge, 1) || !read_(0x63, &termination, 1)) return false;
+  // 0x61-0x63: low bits are 25 mA steps; 0x63 needs bit 4 (termination enable)
+  // set, so 0x11 is 25 mA termination. Keep the reserved upper bits.
+  return write_(0x61, static_cast<uint8_t>((precharge & 0xe0) | 0x01)) &&
+         write_(0x62, static_cast<uint8_t>((charge & 0xe0) | 0x04)) &&
+         write_(0x63, static_cast<uint8_t>((termination & 0xe0) | 0x11));
 }
 
 // IRQ enable 1 (0x41) and IRQ status 1 (0x49), bit 3: PWRON short press.

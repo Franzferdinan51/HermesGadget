@@ -55,6 +55,8 @@ class Canvas {
 
   // Copies a w*h RGB565 block (native byte order) into the framebuffer.
   void blit(int x, int y, int w, int h, const uint16_t* src);
+  // Alpha-blends a w*h RGB565 block with a same-sized coverage buffer (0..255) onto the framebuffer.
+  void blend(int x, int y, int w, int h, const uint16_t* src, const uint8_t* alpha);
   // Draws the src_px*src_px RGB565 picture `src` (native byte order) as a size*size square, by
   // nearest pixel. 0x0000 is transparent: those pixels are left untouched. Its rows band_y to
   // band_y + band_rows - 1 come from `band`, band_rows rows of src_px pixels, instead.

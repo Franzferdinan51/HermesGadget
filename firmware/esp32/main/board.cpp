@@ -398,7 +398,9 @@ BoardConfig make() {
   // The glass corners are ~100 px in radius (measured with a grid): the top bar's text, on glass
   // rows 10-24, needs ~57 px at its top row; 64 plus the bar's 6 px pad leaves some to spare.
   b.amoled.corner_inset = 64;
+  b.amoled.frame_rows = 24;  // internal-RAM band: fast text rendering, no PSRAM copy on flush
   b.amoled.panel = AmoledPanel::Co5300_410;
+  b.amoled.qspi_mhz = 80;   // the CO5300 handles 80 MHz here; cuts a full flush from ~30 ms to ~15 ms
   b.i2c = {15, 14, 400000};
   b.codec.enabled = true;
   b.codec.mclk = 16;
@@ -423,6 +425,9 @@ BoardConfig make() {
   b.touch.width = 410;
   b.touch.height = 502;
   b.touch.offset_y = 8;     // touch reports glass rows; the UI starts at row 8
+  // The FT3168 reports coordinates that match the drawn screen; do not mirror X.
+  // Mirroring X flips taps in the profile grid and the settings title hit area.
+  b.touch.mirror_x = false;
   b.touch.int_wakes = true;  // its short report needs the CPU awake at once (light_sleep below)
   b.axp2101 = true;
   b.rtc.enabled = true;  // PCF85063 at 0x51 on the shared bus keeps UTC across power loss
