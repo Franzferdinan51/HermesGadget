@@ -583,7 +583,7 @@ TEST("app: a turn lasts from TALK until the reply has finished playing") {
   }
   r.app.on_button(hg::Button::Talk, false);
   CHECK(r.app.in_turn());  // waiting for the reply
-  CHECK(!r.app.wifi_turn_active());  // recording sent: modem sleep can return while Hermes thinks
+  CHECK(r.app.wifi_turn_active());  // a turn keeps the radio at full power through the wait
   r.server(R"({"type":"turn.start","turn":"a1"})");
   r.server(R"({"type":"audio.start","stream":5,"rate":16000,"format":"pcm16"})");
   CHECK(r.app.wifi_turn_active());  // reply audio is arriving

@@ -1393,6 +1393,12 @@ void App::h_audio_start(const json::Value& m) {
   in_stream_ = static_cast<int>(m["stream"].as_int(0));
   in_decoded_ = decoded;
   in_rate_ = rate;
+  audio_opened_ms_ = now();
+  audio_rx_packets_ = 0;
+  audio_rx_bytes_ = 0;
+  audio_rx_first_ms_ = 0;
+  audio_rx_last_ms_ = 0;
+  audio_rx_max_gap_ms_ = 0;
   last_turn_rx_ = now();
   status_.clear();  // audible reply: the working-state phrase is over
   turn_takes_screen();
@@ -1404,8 +1410,17 @@ void App::h_audio_start(const json::Value& m) {
 
 void App::h_audio_end(const json::Value& m) {
   if (in_stream_ < 0 || m["stream"].as_int(-1) != in_stream_) return;
+  if (audio_rx_packets_) {
+    const uint32_t first_delay = audio_rx_first_ms_ - audio_opened_ms_;
+    log(LogLevel::Info,
+        "audio rx: " + std::to_string(audio_rx_packets_) + " packets, " + std::to_string(audio_rx_bytes_) +
+            " B, first after " + std::to_string(first_delay) + " ms, max gap " +
+            std::to_string(audio_rx_max_gap_ms_) + " ms, span " +
+            std::to_string(audio_rx_last_ms_ - audio_rx_first_ms_) + " ms");
+  }
   hal_.speaker->end();
   in_stream_ = -1;
+  audio_rx_packets_ = 0;
 }
 
 void App::h_audio_abort(const json::Value& m) {
@@ -1437,6 +1452,18 @@ void App::on_transport_binary(const uint8_t* data, size_t len) {
   }
   if (f.channel == proto::Channel::Audio) {
     if (in_stream_ < 0 || f.stream != in_stream_ || !hal_.speaker) return;
+    {
+      const uint32_t at = now();
+      if (!audio_rx_packets_) {
+        audio_rx_first_ms_ = at;
+      } else {
+        const uint32_t gap = at - audio_rx_last_ms_;
+        if (gap > audio_rx_max_gap_ms_) audio_rx_max_gap_ms_ = gap;
+      }
+      audio_rx_last_ms_ = at;
+      ++audio_rx_packets_;
+      audio_rx_bytes_ += f.payload_len;
+    }
     if (in_decoded_) {
       constexpr size_t kMaxPacketMs = 120;  // the longest Opus packet
       pcm_buf_.resize(static_cast<size_t>(in_rate_) * kMaxPacketMs / 1000);  // the stream's rate, not the profile's

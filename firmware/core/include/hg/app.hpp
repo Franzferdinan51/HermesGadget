@@ -325,9 +325,11 @@ class App {
   // A turn is under way: listening, waiting for a reply, or responding, which lasts until the
   // reply has finished playing.
   bool in_turn() const { return mode_ != Mode::Idle; }
-  // True while a turn needs Wi-Fi at full power: sending the recording or hearing
-  // the reply. Waiting for Hermes after the recording is sent can use modem sleep.
-  bool wifi_turn_active() const { return in_turn() && (mode_ != Mode::Thinking || recording_unsent()); }
+  // True while a turn needs Wi-Fi at full power: the whole turn, from pressing
+  // TALK through waiting for Hermes until the reply has finished playing.
+  // Modem sleep while waiting made reply audio arrive in bursts on the 2.06's
+  // access point and the speaker stuttered, so waiting does not use it.
+  bool wifi_turn_active() const { return in_turn(); }
   // Reporting a TALK press starts something no release can take back: the open
   // tap-mode recording is sent, or the question on screen is answered (a choice,
   // TALK picks). A board whose only OK key doubles as CANCEL asks this before it
@@ -939,6 +941,16 @@ class App {
   std::vector<int16_t> pcm_buf_;
   int in_stream_ = -1;
   bool in_decoded_ = false;  // the current speaker stream arrives compressed (hal_.speaker_decoder)
+  // Audio receive statistics for the current speaker stream: packet count, bytes,
+  // first packet delay after audio.start, longest gap between packets, and last
+  // packet time. Logged at audio.end so a playback underrun can be told apart
+  // from Wi-Fi delivery gaps.
+  uint32_t audio_opened_ms_ = 0;
+  uint32_t audio_rx_packets_ = 0;
+  uint32_t audio_rx_bytes_ = 0;
+  uint32_t audio_rx_first_ms_ = 0;
+  uint32_t audio_rx_last_ms_ = 0;
+  uint32_t audio_rx_max_gap_ms_ = 0;
   uint32_t in_rate_ = 0;     // the current speaker stream's sample rate
   uint32_t id_counter_ = 0;
 
