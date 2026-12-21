@@ -376,6 +376,7 @@ class Ui {
   void draw_pip(Canvas& c, const UiModel& m, const HeroGeom& g) const;
   mutable std::vector<uint16_t> pip_body_;      // cached shaded orb, keyed by size
   mutable int pip_body_size_ = 0;
+  mutable bool pip_body_saiyan_ = false;       // cached orb has the Super Saiyan hair and glow
   mutable std::vector<uint16_t> pip_fx_rgb_;    // cached antialiased eyes/mouth overlay
   mutable std::vector<uint8_t> pip_fx_a_;
   mutable uint32_t pip_fx_key_ = 0;

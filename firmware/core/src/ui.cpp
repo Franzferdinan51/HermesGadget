@@ -298,10 +298,11 @@ struct PipPose {
   int16_t shear = 0;               // body tilt in thousandths per head-height
   int8_t breath = 0;               // squash in pixels
   bool smile = false;
+  bool saiyan = false;             // charging: golden hair and aura
 
   uint32_t key() const {
     return Hash().val(static_cast<int>(expr)).val(gaze_x).val(gaze_y).val(eye_open).val(mouth_open)
-        .val(shear).val(breath).val(smile).get();
+        .val(shear).val(breath).val(smile).val(saiyan).get();
   }
 };
 
@@ -338,6 +339,7 @@ PipExpr pip_expr(const UiModel& m) {
 PipPose pip_pose(const UiModel& m) {
   PipPose p;
   p.expr = pip_expr(m);
+  p.saiyan = m.battery_charging;
   const uint32_t f = m.frame;
   const bool anim = m.animate;
   // Saccades every 1.2-1.4 s, eased over two frames; the 10 Hz frame keeps it cheap.
@@ -424,10 +426,60 @@ float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
 // a pear-shaped bubble (superellipse + subtle organic wobble), dark glass gradient, inner ambient,
 // crisp lit rim, bounce light and a soft specular highlight. The background stays black, so the
 // cached sprite can be blitted without alpha. Nearly all of its pixels are very dark.
-void build_pip_body(std::vector<uint16_t>& out, int size) {
+void build_pip_body(std::vector<uint16_t>& out, int size, bool saiyan) {
   out.assign(static_cast<size_t>(size) * static_cast<size_t>(size), 0);
   const float S = static_cast<float>(size);
   const float c = S * 0.5f;
+  // Super Saiyan charging look: golden hair in eight triangular spikes fanning out from the top
+  // of the bubble, plus a warm aura and gold rim instead of the usual blue glow. Hair coordinates
+  // are fractions of the face size from the centre; all tips stay inside the cached sprite box.
+  struct Spike {
+    float ax, ay, bx, by, cx, cy, minx, maxx, miny, maxy;
+  };
+  Spike spikes[8];
+  int spike_count = 0;
+  if (saiyan) {
+    static constexpr float kSpikes[8][6] = {
+        {-0.10f, -0.285f, 0.035f, -0.285f, -0.025f, -0.485f},
+        {0.015f, -0.285f, 0.145f, -0.290f, 0.075f, -0.480f},
+        {-0.235f, -0.285f, -0.095f, -0.285f, -0.185f, -0.465f},
+        {0.085f, -0.285f, 0.240f, -0.285f, 0.175f, -0.460f},
+        {-0.340f, -0.225f, -0.200f, -0.315f, -0.345f, -0.405f},
+        {0.190f, -0.315f, 0.350f, -0.225f, 0.350f, -0.405f},
+        {-0.400f, -0.145f, -0.290f, -0.280f, -0.435f, -0.325f},
+        {0.290f, -0.280f, 0.410f, -0.145f, 0.440f, -0.325f},
+    };
+    for (const auto& s : kSpikes) {
+      Spike& t = spikes[spike_count++];
+      t.ax = s[0] * S; t.ay = s[1] * S;
+      t.bx = s[2] * S; t.by = s[3] * S;
+      t.cx = s[4] * S; t.cy = s[5] * S;
+      t.minx = std::min(t.ax, std::min(t.bx, t.cx)) - 1.5f;
+      t.maxx = std::max(t.ax, std::max(t.bx, t.cx)) + 1.5f;
+      t.miny = std::min(t.ay, std::min(t.by, t.cy)) - 1.5f;
+      t.maxy = std::max(t.ay, std::max(t.by, t.cy)) + 1.5f;
+    }
+  }
+  auto spike_cov = [](float px, float py, const Spike& t) -> float {
+    if (px < t.minx || px > t.maxx || py < t.miny || py > t.maxy) return 0.0f;
+    auto side = [](float ax, float ay, float bx, float by, float x, float y) {
+      return (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+    };
+    float area = side(t.ax, t.ay, t.bx, t.by, t.cx, t.cy);
+    float e0 = side(t.ax, t.ay, t.bx, t.by, px, py);
+    float e1 = side(t.bx, t.by, t.cx, t.cy, px, py);
+    float e2 = side(t.cx, t.cy, t.ax, t.ay, px, py);
+    if (area < 0) { area = -area; e0 = -e0; e1 = -e1; e2 = -e2; }
+    if (area < 1e-4f || e0 < 0 || e1 < 0 || e2 < 0) return 0.0f;
+    auto len = [](float ax, float ay, float bx, float by) {
+      const float dx = bx - ax, dy = by - ay;
+      return std::sqrt(dx * dx + dy * dy) + 1e-6f;
+    };
+    const float d = std::min(e0 / len(t.ax, t.ay, t.bx, t.by),
+                             std::min(e1 / len(t.bx, t.by, t.cx, t.cy),
+                                      e2 / len(t.cx, t.cy, t.ax, t.ay)));
+    return clamp01(d + 0.5f);
+  };
   // Bubble silhouette: a pear-shaped superellipse — softer dome, fuller base. No transcendental
   // shaping functions, so the one-time render stays quick on the S3.
   const float rx = S * 0.435f, ry_top = S * 0.338f, ry_bot = S * 0.432f;
@@ -473,9 +525,15 @@ void build_pip_body(std::vector<uint16_t>& out, int size) {
         // Soft ambient bloom just inside the edge (quadratic falloff).
         const float it = clamp01(1.0f - din / (S * 0.10f));
         const float inner = it * it * (0.18f + 0.82f * L);
-        R += 20.0f * inner;
-        G += 50.0f * inner;
-        B += 84.0f * inner;
+        if (saiyan) {  // warm golden inner light instead of the usual cyan glow
+          R += 30.0f * inner;
+          G += 22.0f * inner;
+          B += 4.0f * inner;
+        } else {
+          R += 20.0f * inner;
+          G += 50.0f * inner;
+          B += 84.0f * inner;
+        }
         // A darker lower interior gives the sphere volume.
         const float low = clamp01((py / ry_bot - 0.15f) / 0.75f);
         R *= 1.0f - 0.50f * low;
@@ -488,9 +546,15 @@ void build_pip_body(std::vector<uint16_t>& out, int size) {
         const float bounce = clamp01(-0.45f * xn + 0.55f * ynz) * 0.55f;
         const float rimAmt = rim * clamp01(0.25f + 0.75f * std::max(rimL, bounce));
         const float rb = 0.30f + 0.70f * rimL;
-        R = R * (1.0f - 0.65f * rimAmt) + (128.0f * rb + 58.0f * bounce) * rimAmt;
-        G = G * (1.0f - 0.65f * rimAmt) + (184.0f * rb + 104.0f * bounce) * rimAmt;
-        B = B * (1.0f - 0.65f * rimAmt) + (232.0f * rb + 150.0f * bounce) * rimAmt;
+        if (saiyan) {  // gold rim for the Super Saiyan glow
+          R = R * (1.0f - 0.65f * rimAmt) + (255.0f * rb + 72.0f * bounce) * rimAmt;
+          G = G * (1.0f - 0.65f * rimAmt) + (196.0f * rb + 52.0f * bounce) * rimAmt;
+          B = B * (1.0f - 0.65f * rimAmt) + (56.0f * rb + 14.0f * bounce) * rimAmt;
+        } else {
+          R = R * (1.0f - 0.65f * rimAmt) + (128.0f * rb + 58.0f * bounce) * rimAmt;
+          G = G * (1.0f - 0.65f * rimAmt) + (184.0f * rb + 104.0f * bounce) * rimAmt;
+          B = B * (1.0f - 0.65f * rimAmt) + (232.0f * rb + 150.0f * bounce) * rimAmt;
+        }
         // Soft elongated specular on the upper-left shoulder (quadratic falloff).
         const float qx = px / S, qy = py / S;
         const float hx = qx + 0.165f, hy = qy + 0.185f;
@@ -499,26 +563,64 @@ void build_pip_body(std::vector<uint16_t>& out, int size) {
         const float ey = (hx * sr + hy * cr) / 0.095f;
         const float st = clamp01(1.0f - (ex * ex + ey * ey));
         const float spec = st * st * clamp01((din - 4.0f) / 10.0f) * 0.72f;
-        R = R * (1.0f - spec) + 132.0f * spec;
-        G = G * (1.0f - spec) + 188.0f * spec;
-        B = B * (1.0f - spec) + 238.0f * spec;
+        R = R * (1.0f - spec) + (saiyan ? 255.0f : 132.0f) * spec;
+        G = G * (1.0f - spec) + (saiyan ? 236.0f : 188.0f) * spec;
+        B = B * (1.0f - spec) + (saiyan ? 172.0f : 238.0f) * spec;
         // A small sharp glint inside the soft highlight.
         const float gx2 = (qx + 0.245f) / 0.050f, gy2 = (qy + 0.255f) / 0.024f;
         const float gt = clamp01(1.0f - (gx2 * gx2 + gy2 * gy2) * 0.70f);
         const float gl = gt * gt * 0.78f;
         R += 135.0f * gl;
-        G += 182.0f * gl;
-        B += 220.0f * gl;
+        G += (saiyan ? 172.0f : 182.0f) * gl;
+        B += (saiyan ? 150.0f : 220.0f) * gl;
         R *= cov;
         G *= cov;
         B *= cov;
       } else {
         const float dout = -din;
-        const float ht = clamp01(1.0f - dout / (S * 0.07f));
-        const float halo = ht * ht * 0.32f;
-        R = 28.0f * halo;
-        G = 78.0f * halo;
-        B = 124.0f * halo;
+        if (saiyan) {  // wide golden aura with a hot ring just outside the bubble
+          const float aura = clamp01(1.0f - dout / (S * 0.16f));
+          const float a = aura * aura;
+          R = 255.0f * a * 0.88f;
+          G = 186.0f * a * 0.70f;
+          B = 30.0f * a * 0.38f;
+          const float core = clamp01(1.0f - dout / (S * 0.03f));
+          const float cc = core * core;
+          R += 150.0f * cc;
+          G += 130.0f * cc;
+          B += 42.0f * cc;
+        } else {
+          const float ht = clamp01(1.0f - dout / (S * 0.07f));
+          const float halo = ht * ht * 0.32f;
+          R = 28.0f * halo;
+          G = 78.0f * halo;
+          B = 124.0f * halo;
+        }
+      }
+      if (saiyan) {
+        // Hair sits over the top of the bubble: a jagged fringe across the dome plus the spikes.
+        float hair = 0.0f;
+        for (int i = 0; i < spike_count; ++i) hair = std::max(hair, spike_cov(px, py, spikes[i]));
+        if (din > 0) {
+          const float cellf = (px / S) * 8.0f + 0.35f;
+          const int cell = static_cast<int>(cellf >= 0 ? cellf : cellf - 1.0f);
+          const float zig = std::fabs((cellf - static_cast<float>(cell)) - 0.5f) * 2.0f;
+          const float fringe = (-0.246f - 0.052f * zig) * S;
+          hair = std::max(hair, clamp01((fringe - py) / 1.5f + 0.5f));
+        }
+        if (hair > 0.002f) {
+          const float tip = clamp01((-py / S - 0.16f) / 0.32f);
+          float hr = 208.0f + 47.0f * tip;
+          float hg = 128.0f + 120.0f * tip;
+          float hb = 10.0f + 96.0f * tip * tip;
+          const float shine = clamp01((tip - 0.62f) * 2.6f) * hair;
+          hr = std::min(255.0f, hr + 55.0f * shine);
+          hg = std::min(255.0f, hg + 45.0f * shine);
+          hb = std::min(255.0f, hb + 70.0f * shine);
+          R = R * (1.0f - hair) + hr * hair;
+          G = G * (1.0f - hair) + hg * hair;
+          B = B * (1.0f - hair) + hb * hair;
+        }
       }
       out[static_cast<size_t>(y) * size + x] = rgb565(ch(R + d), ch(G + d), ch(B + d));
     }
@@ -2489,9 +2591,10 @@ void Ui::draw_pip(Canvas& c, const UiModel& m, const HeroGeom& g) const {
   const PipPose p = pip_pose(m);
   const int size = g.size;
   const int cx = g.x + size / 2, cy = g.y + size / 2;
-  if (pip_body_size_ != size) {
-    build_pip_body(pip_body_, size);
+  if (pip_body_size_ != size || pip_body_saiyan_ != p.saiyan) {
+    build_pip_body(pip_body_, size, p.saiyan);
     pip_body_size_ = size;
+    pip_body_saiyan_ = p.saiyan;
     pip_fx_key_ = 0;
   }
   c.blit(g.x, g.y + p.breath, size, size, pip_body_.data());

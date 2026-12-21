@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- While charging, the companion Pip face turns Super Saiyan: golden spiky hair, a golden rim and a warm aura around the orb; it returns to the normal blue bubble when unplugged.
 - A turn keeps Wi-Fi at full power through the wait for Hermes again: minimum modem sleep while waiting left the 2.06's access point holding reply frames and the speaker cutting in and out. Waiting still sleeps the screen at the timeout, and the reply wakes it.
 - The resting clock now shows even when the screen timeout is at or shorter than the clock's rest: it appears at the dim step (half the timeout) and stays lit until the timeout darkens the screen, instead of the screen sleeping first and the clock never being seen.
 - Waiting for Hermes after a recording is sent now sleeps the screen at the normal timeout until the reply (or an error notice) wakes it. The screen still dims halfway through the timeout; a long wait no longer holds the display awake.
