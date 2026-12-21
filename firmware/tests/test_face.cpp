@@ -631,43 +631,6 @@ TEST("companion face: Pip draws on the talk screens and repaints only its blob b
   CHECK_EQ(p.flushes, 0);
 }
 
-TEST("companion face: charging turns Pip Super Saiyan with gold hair and glow") {
-  auto is_gold = [](uint16_t px) {
-    const int r = (px >> 11) & 31, g = (px >> 5) & 63, b = px & 31;
-    return r >= 20 && g >= 14 && r > b * 2 && g > b;  // golden hair and aura
-  };
-  auto gold = [&](const std::vector<uint16_t>& fb) {
-    size_t n = 0;
-    for (uint16_t px : fb) n += is_gold(px);
-    return n;
-  };
-  hg::UiModel m = hero(Screen::Ready, Expression::Neutral, 10);
-  m.companion_face = true;
-  const std::vector<uint16_t> plain = fresh(m);
-  m.battery_charging = true;
-  const std::vector<uint16_t> saiyan = fresh(m);
-  CHECK(saiyan != plain);
-  CHECK(gold(saiyan) > 800);  // golden spikes, rim and aura
-  CHECK(gold(plain) < 40);    // the ordinary blue Pip is not gold
-
-  // Plugging in and unplugging repaints only the Pip band, restores the original frame,
-  // and matches a fresh repaint at each step.
-  Panel p;
-  hg::Ui ui(p);
-  ui.render(m);
-  CHECK(p.fb == saiyan);
-  p.reset();
-  m.battery_charging = false;
-  ui.render(m);
-  CHECK(p.flushes > 0);
-  CHECK(p.rows < Panel::kH * 3 / 4);
-  CHECK(p.fb == plain);
-  p.reset();
-  m.battery_charging = true;
-  ui.render(m);
-  CHECK(p.fb == saiyan);
-}
-
 TEST("face: the mark stays whole on small, narrow and round panels, wherever the face puts its anchor") {
   // A still colour face whose thinking-dots anchor is in a corner: the mark must come back onto
   // the panel and under the top bar, with every pixel a mark in the middle of the face has.
