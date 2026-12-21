@@ -7721,6 +7721,26 @@ TEST("clock: rest counts from the end of the speech and of the reply text") {
   CHECK(r.app.screen() == hg::Screen::Clock);
 }
 
+TEST("clock: when the screen timeout is at or before its rest, it shows at the dim step") {
+  Rig r;
+  r.fake.backlight = true;
+  r.bring_online(true);
+  r.fake.wall = kWallSaturday;
+  r.fake.wall_ok = true;
+  CHECK_EQ(r.app.console("set clock 30"), std::string("@ok clock"));
+  CHECK_EQ(r.app.console("set screen_timeout 30"), std::string("@ok screen_timeout"));
+  r.advance(14000);
+  CHECK(r.app.screen() == hg::Screen::Ready);
+  CHECK_EQ(r.fake.brightness, 100);
+  r.advance(2000);  // the dim step at 15 s: the clock replaces the Ready screen
+  CHECK(r.app.screen() == hg::Screen::Clock);
+  CHECK_EQ(r.fake.brightness, 10);
+  r.server(R"({"type":"ping"})");
+  r.advance(15000);  // the full timeout still darkens it
+  CHECK_EQ(r.fake.brightness, 0);
+  CHECK(r.app.screen() == hg::Screen::Ready);
+}
+
 TEST("clock: the screen timeout dims and darkens it, and what wakes it comes back at the setting") {
   Rig r;
   r.fake.backlight = true;

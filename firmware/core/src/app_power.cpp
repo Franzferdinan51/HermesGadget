@@ -470,10 +470,20 @@ void App::leave_face_down() {
   log(LogLevel::Info, "face up: screen on");
 }
 
+// How long the Ready screen must rest before the clock replaces it. A screen
+// timeout at or before the chosen rest would sleep the screen before the clock
+// could ever show, so in that case the clock appears at the dim step instead.
+uint32_t App::clock_rest_ms() const {
+  if (!clock_after_ms_) return 0;
+  if (screen_timeout_ms_ && clock_after_ms_ >= screen_timeout_ms_)
+    return std::max<uint32_t>(1, screen_timeout_ms_ / 2);
+  return clock_after_ms_;
+}
+
 // The clock rests only on an online, paired Ready screen that nothing else is
 // using: no turn, no overlay, no settings, no message waiting to be read.
 bool App::clock_blocked() const {
-  if (!clock_after_ms_ || !hal_.display || !wall_valid_) return true;
+  if (!clock_rest_ms() || !hal_.display || !wall_valid_) return true;
   if (phase_ != Phase::Online || !paired_) return true;
   // Widgets left open rest too: the clock takes turns with them (update_model).
   if (screen_busy() || settings_open() || (overlay_ != Overlay::None && overlay_ != Overlay::Widgets)) return true;
@@ -504,7 +514,7 @@ void App::clock_tick() {
   // Rest counts from the later of the last blocked frame and the last activity
   // (signed ages, like the timers), so speech and a reply's text hold it off.
   const uint32_t rest_at = static_cast<int32_t>(clock_rest_at_ - activity_at_) >= 0 ? clock_rest_at_ : activity_at_;
-  if (static_cast<int32_t>(now() - rest_at) < static_cast<int32_t>(clock_after_ms_)) return;
+  if (static_cast<int32_t>(now() - rest_at) < static_cast<int32_t>(clock_rest_ms())) return;
   clock_showing_ = true;
   apply_backlight();  // a clock that starts on a dimmed screen keeps the dim level
   update_model();

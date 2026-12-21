@@ -521,7 +521,8 @@ class App {
   void leave_face_down();
   json::Value power_value() const;
   // The resting clock (app_power.cpp): it shows on an online, paired Ready
-  // screen once `clock_after_ms_` of rest has passed without anything on it.
+  // screen once `clock_rest_ms()` of rest has passed without anything on it.
+  uint32_t clock_rest_ms() const;
   bool clock_blocked() const;
   void clock_tick();
   json::Value status_value() const;
