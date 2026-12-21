@@ -1269,6 +1269,7 @@ void App::h_turn_end(const json::Value& m) {
   if (m["outcome"].as_string() == "failure" && reply_.empty()) {
     notice_ = tr(i18n::Msg::RequestFailed);
     notice_until_ = now() + 8000;
+    wake_display();  // the wait may have gone dark
   }
   // A recording still uploading is the next turn: the one that ended is an earlier one.
   if (mode_ == Mode::Thinking && !rec_on_) {
@@ -2867,6 +2868,7 @@ void App::tick() {
       mode_since_ = t;
       notice_ = tr(i18n::Msg::CouldntSendRecording);
       notice_until_ = t + 8000;
+      wake_display();
       update_model();
     }
   }
@@ -2883,6 +2885,7 @@ void App::tick() {
     mode_ = Mode::Idle;
     notice_ = tr(i18n::Msg::NoReplyFromHermes);
     notice_until_ = t + 8000;
+    wake_display();
     update_model();
   }
   if (mode_ == Mode::Responding && !speaking()) {

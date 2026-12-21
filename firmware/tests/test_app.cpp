@@ -1783,16 +1783,21 @@ void wait_quietly(Rig& r, uint32_t ms) {
 }
 }  // namespace
 
-TEST("app: once Hermes starts the turn, Thinking waits with the screen lit but dimmed through a long task") {
+TEST("app: once Hermes starts the turn, Thinking dims then sleeps on its timeout and the reply wakes it") {
   Rig r(Rig::touch_profile());
   r.fake.backlight = true;
   r.bring_online(true);
   CHECK_EQ(r.app.console("set screen_timeout 30"), std::string("@ok screen_timeout"));
   ask_by_voice(r);
   r.server(R"({"type":"turn.start","turn":"a1"})");
+  r.advance(16000);
+  CHECK(r.app.screen() == hg::Screen::Thinking);
+  CHECK_EQ(r.fake.brightness, 10);  // dimmed after half the timeout
+  r.advance(15000);
+  CHECK_EQ(r.fake.brightness, 0);  // dark at the full timeout, not left dim for the whole wait
   wait_quietly(r, 10 * 60000);  // ten minutes without a status phrase
   CHECK(r.app.screen() == hg::Screen::Thinking);
-  CHECK_EQ(r.fake.brightness, 10);  // dimmed after half the timeout, not dark
+  CHECK_EQ(r.fake.brightness, 0);  // pings do not wake the wait
   r.server(R"({"type":"reply","turn":"a1","text":"Done at last."})");
   r.server(R"({"type":"turn.end","turn":"a1","outcome":"success"})");
   r.advance(200);
@@ -1800,15 +1805,20 @@ TEST("app: once Hermes starts the turn, Thinking waits with the screen lit but d
   CHECK_EQ(r.fake.brightness, 100);  // the reply brings the light back
   CHECK_EQ(r.app.model().body, std::string("Done at last."));
 
-  // A request Hermes never took up still gives up after three minutes.
+  // A request Hermes never took up still gives up after three minutes, and the
+  // notice wakes a screen the wait had darkened.
   Rig lost(Rig::touch_profile());
+  lost.fake.backlight = true;
   lost.bring_online(true);
+  CHECK_EQ(lost.app.console("set screen_timeout 30"), std::string("@ok screen_timeout"));
   ask_by_voice(lost);
   wait_quietly(lost, 170000);
   CHECK(lost.app.screen() == hg::Screen::Thinking);
+  CHECK_EQ(lost.fake.brightness, 0);
   lost.server(R"({"type":"ping"})");
   lost.advance(11000);
   CHECK(lost.app.screen() == hg::Screen::Ready);
+  CHECK_EQ(lost.fake.brightness, 100);
   CHECK_EQ(lost.app.model().detail, std::string("No reply from Hermes"));
 }
 

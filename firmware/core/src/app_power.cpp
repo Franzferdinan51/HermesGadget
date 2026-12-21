@@ -351,21 +351,22 @@ void App::power_tick() {
     // Something for the user wakes the screen. A connection still settling keeps a
     // lit screen lit, but leaves a dark one dark: Wi-Fi coming and going (a commute)
     // must not turn the screen on and leave it on.
-    // Waiting for Hermes can take a while: let it dim after half the timeout,
-    // without sleeping or counting as activity, and brighten when the reply arrives.
-    const bool waiting = mode_ == Mode::Thinking && !recording_unsent();
+    // Waiting for Hermes can take a while: let it dim after half the timeout, then
+    // sleep on the normal timeout; the reply (or a notice) wakes the screen. With
+    // the screen dark, the wait can light-sleep and let Wi-Fi use deep modem sleep.
+    const bool waiting = mode_ == Mode::Thinking && !recording_unsent() && !speaking() && !prompt_showing() &&
+                         overlay_ == Overlay::None && !ota_busy() && ota_ != Ota::Restarting;
     if (busy || (!settled && !display_sleeping_)) {
-      if (waiting && !display_sleeping_) {
-        // Once dimmed, keep the idle timer fresh: whatever ends the wait (a
-        // reply, a notice, an error) gets its full timeout from then.
-        if (display_dimmed_) {
-          activity_at_ = now();
-        } else {
+      if (waiting) {
+        if (!display_sleeping_ && screen_timeout_ms_) {
           const uint32_t elapsed = now() - activity_at_;
-          if (screen_timeout_ms_ && elapsed >= screen_timeout_ms_ / 2) {
+          if (elapsed >= screen_timeout_ms_) {
+            display_dimmed_ = false;
+            display_sleeping_ = true;
+            apply_backlight();
+          } else if (elapsed >= screen_timeout_ms_ / 2 && !display_dimmed_) {
             display_dimmed_ = true;
             apply_backlight();
-            activity_at_ = now();
           }
         }
       } else {
@@ -390,7 +391,10 @@ void App::power_tick() {
     }
     // Online, or waiting for Wi-Fi between join attempts (the port holds the chip
     // awake while an attempt runs). Reconnecting to Hermes isn't idle: awake.
-    doze = idle && display_sleeping_ && on_battery_;
+    // A dark screen waiting for Hermes has nothing to draw or hear: light sleep
+    // and deeper Wi-Fi sleep are fine until the reply wakes it.
+    const bool waiting_dark = waiting && display_sleeping_;
+    doze = (idle || waiting_dark) && display_sleeping_ && on_battery_;
   }
   set_dozing(doze);
 }
